@@ -141,6 +141,41 @@ describe("FloatBar settings", () => {
     });
   });
 
+  it("keeps the strip provider controls usable for a floating-bar-only setup", () => {
+    const set = vi.fn();
+    render(
+      <FloatBarSettingsSection
+        settings={{ ...settings, taskbarWidgetEnabled: false, floatBarEnabled: true }}
+        saving={false}
+        set={set}
+      />,
+    );
+
+    const grok = screen.getByRole("checkbox", { name: "Show Grok on taskbar strip" });
+    expect(grok).toBeEnabled();
+    expect(screen.getByRole("checkbox", { name: "ShowResetTimeInline" })).toBeEnabled();
+
+    fireEvent.click(grok);
+    expect(set).toHaveBeenCalledWith({
+      floatBarProviderIds: ["codex", "claude", "cursor"],
+    });
+  });
+
+  it("disables the strip provider controls when neither strip surface is on", () => {
+    render(
+      <FloatBarSettingsSection
+        settings={{ ...settings, taskbarWidgetEnabled: false, floatBarEnabled: false }}
+        saving={false}
+        set={vi.fn()}
+      />,
+    );
+
+    expect(
+      screen.getByRole("checkbox", { name: "Show Grok on taskbar strip" }),
+    ).toBeDisabled();
+    expect(screen.getByRole("checkbox", { name: "ShowResetTimeInline" })).toBeDisabled();
+  });
+
   it("restores automatic strip order", () => {
     const set = vi.fn();
     render(
@@ -302,6 +337,43 @@ describe("FloatBar settings", () => {
     expect(set).toHaveBeenCalledWith({
       taskbarAccountByProvider: { codex: "work-id" },
     });
+  });
+
+  it("lets a floating-bar-only user pin which seat the bar shows", async () => {
+    getDirectoryAccounts.mockResolvedValue([
+      {
+        providerId: "codex",
+        displayName: "Codex",
+        envVar: "CODEX_HOME",
+        activeIndex: 0,
+        followingCli: false,
+        ambientDir: "C:\\codex",
+        accounts: ["personal", "work"].map((name, index) => ({
+          id: `${name}-id`,
+          label: name,
+          configDir: `C:\\codex-${name}`,
+          tint: null,
+          isActive: index === 0,
+          signedIn: true,
+          email: `${name}@example.test`,
+          organization: null,
+          plan: "plus",
+          addedAt: "Jan 1, 2026",
+          lastUsed: null,
+        })),
+      },
+    ]);
+    render(
+      <FloatBarSettingsSection
+        settings={{ ...settings, taskbarWidgetEnabled: false, floatBarEnabled: true }}
+        saving={false}
+        set={vi.fn()}
+      />,
+    );
+
+    expect(
+      await screen.findByRole("combobox", { name: "Taskbar account for Codex" }),
+    ).toBeEnabled();
   });
 
   it("does not show an account picker for single-account providers", async () => {
