@@ -946,11 +946,16 @@ fn build_tooltip_with(
         if s.error.is_some() {
             return format!("{}  {}", s.display_name, error_label);
         }
+        // A kept reading is marked stale on every row that shows a value:
+        // the full label where there is room, "~" where there is not.
+        let stale = s.stale_error.is_some();
         if let Some(headline) = recorded_totals_headline(s) {
             let name = truncate_tooltip_text(&s.display_name, 12);
-            return match detail {
-                0 | 1 => format!("{name} · {headline}"),
-                _ => format!("{name} {headline}"),
+            return match (detail, stale) {
+                (0 | 1, false) => format!("{name} · {headline}"),
+                (0 | 1, true) => format!("{name} · {headline}{stale_label}"),
+                (_, false) => format!("{name} {headline}"),
+                (_, true) => format!("{name} ~{headline}"),
             };
         }
         // The window the strip tile shows, not always `primary`: with weekly
@@ -1004,9 +1009,6 @@ fn build_tooltip_with(
                 _ => format!("{name} {compact_label} {}", get_text(lang, compact)),
             };
         }
-        // A reading kept after a failed refresh is not current: say so where
-        // there is room, and mark the number as approximate where there is not.
-        let stale = s.stale_error.is_some();
         let approx = if stale { "~" } else { "" };
         let mut line = match detail {
             0 | 1 => format!("{name} · {label} · {percent:.0}% {percent_suffix}"),
@@ -1720,6 +1722,29 @@ mod tests {
             codexbar::settings::Language::English,
         );
         assert_eq!(label, "DeepSeek Harness ¥42.12");
+    }
+
+    /// The wallet headline returned before the stale check, so a balance kept
+    /// after a failed refresh read as current.
+    #[test]
+    fn a_kept_deepseek_harness_headline_is_marked_stale() {
+        let mut dsh = fake_snapshot("deepseekharness", "DeepSeek Harness", 0.0);
+        dsh.primary.reset_description = Some("¥42.12".to_string());
+        dsh.stale_error = Some("Timeout".to_string());
+        let name = truncate_tooltip_text("DeepSeek Harness", 12);
+
+        let tooltip = build_tooltip(&[&dsh], codexbar::settings::Language::English, false);
+        assert_eq!(tooltip, format!("{name} · ¥42.12 (Stale data)"));
+
+        let codex = fake_snapshot("codex", "Codex", 80.0);
+        let claude = fake_snapshot("claude", "Claude", 57.0);
+        let cursor = fake_snapshot("cursor", "Cursor", 85.0);
+        let compact = build_tooltip(
+            &[&dsh, &codex, &claude, &cursor],
+            codexbar::settings::Language::English,
+            false,
+        );
+        assert!(compact.contains(&format!("{name} ~¥42.12")), "{compact}");
     }
 
     #[test]

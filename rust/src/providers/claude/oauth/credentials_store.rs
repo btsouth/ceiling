@@ -585,8 +585,13 @@ fn persist_refreshed_file(
     path: &Path,
     exchanged_refresh_token: &str,
 ) -> Result<Option<ClaudeOAuthCredentials>, ProviderError> {
+    // Never recreate a credentials file that is gone (a sign-out deletes it),
+    // but do not report the token as saved either: it stays pending, and a
+    // file that comes back still holding the exchanged token gets it.
     if !path.exists() {
-        return Ok(None);
+        return Err(ProviderError::OAuth(
+            "Claude credentials file is missing; the refreshed token was not saved".to_string(),
+        ));
     }
 
     // Lock the resolved target, not the link. A Windows path that links at a
@@ -957,6 +962,33 @@ mod tests {
         // The retired token no longer shadows what is on disk.
         let on_disk = parse_credentials_json(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(cached_refreshed_if_fresher(&source, &on_disk).is_none());
+    }
+
+    /// A credentials file that vanished between the read and the retry used to
+    /// count as saved, so the pending token was dropped and lost on quit.
+    #[test]
+    fn a_missing_file_keeps_the_save_pending_without_recreating_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(".credentials.json");
+        let source = CredentialSource::File(path.clone());
+        let refreshed = refreshed_credentials("waiting-access");
+        mark_persist_pending(&source, &refreshed, "old-refresh");
+
+        retry_pending_persist(&source);
+        assert!(persist_is_pending(&source));
+        assert!(
+            !path.exists(),
+            "a missing credentials file is never recreated"
+        );
+
+        // The file comes back still holding the exchanged token.
+        seed_credentials_file(dir.path());
+        retry_pending_persist(&source);
+
+        assert!(!persist_is_pending(&source));
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(root["claudeAiOauth"]["accessToken"], "waiting-access");
     }
 
     #[test]

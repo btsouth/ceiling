@@ -154,6 +154,8 @@ fn finish_check(
     if failed && origin == CheckOrigin::Scheduled {
         guard.update_state = before.state;
         guard.update_info = before.info;
+        // The check still ran; "last checked" covers failures too.
+        guard.last_update_check_ms = Some(chrono::Utc::now().timestamp_millis());
         return CheckCompletion::Failed;
     }
     let result = match origin {
@@ -1072,6 +1074,10 @@ mod tests {
 
         assert_eq!(completion, CheckCompletion::Failed);
         assert_eq!(state.update_state, UpdateState::Idle);
+        assert!(
+            state.last_update_check_ms.is_some(),
+            "a failed check still records when it ran"
+        );
     }
 
     /// The About button and the tray item must still say why a check failed.

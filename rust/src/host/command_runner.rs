@@ -186,6 +186,9 @@ impl CommandRunner {
         self.configure_command_environment(&mut cmd);
         Self::configure_command_stdio(&mut cmd);
         Self::hide_windows_console(&mut cmd);
+        // Unix: lead a process group, so the timeout in `finish_child` can
+        // kill what the CLI started and not only the CLI itself.
+        super::process_tree::contain(&mut cmd);
 
         cmd.spawn()
             .map_err(|e| CommandError::LaunchFailed(e.to_string()))
@@ -550,6 +553,31 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "timeout took {:?}",
             started.elapsed()
+        );
+    }
+
+    /// A timeout must take the CLI's own children too; killing only the
+    /// direct child left them running with the pipes open.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_timed_out_command_takes_its_grandchild_with_it() {
+        use crate::host::process_tree::test_support;
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let pid_file = temp.path().join("grandchild.pid");
+        let options = CommandOptions {
+            timeout: Duration::from_secs(2),
+            initial_delay: Duration::ZERO,
+            extra_args: vec!["-c".to_string(), test_support::grandchild_script(&pid_file)],
+            ..CommandOptions::default()
+        };
+
+        let result = CommandRunner::new().run("sh", None, &options).unwrap();
+
+        assert!(result.timed_out);
+        assert!(
+            test_support::grandchild_exits(&pid_file),
+            "the grandchild outlived the timed-out command"
         );
     }
 

@@ -432,11 +432,11 @@ fn update_http_client() -> Result<reqwest::Client, String> {
 }
 
 async fn start_download(download_url: &str) -> Result<reqwest::Response, String> {
-    let response = update_http_client()?
-        .get(download_url)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to start download: {}", e))?;
+    let response = await_response_headers(
+        update_http_client()?.get(download_url).send(),
+        DOWNLOAD_STALL_TIMEOUT,
+    )
+    .await?;
 
     if response.status().is_success() {
         Ok(response)
@@ -446,6 +446,28 @@ async fn start_download(download_url: &str) -> Result<reqwest::Response, String>
             response.status()
         ))
     }
+}
+
+/// Wait for the response headers, failing after `timeout`.
+///
+/// `connect_timeout` only covers the connection. A server that accepts it and
+/// then never answers kept `send()` waiting forever, with the state stuck at
+/// Downloading. The body has its own per-chunk deadline, so a healthy large
+/// download can still take as long as it needs.
+async fn await_response_headers<F, T, E>(send: F, timeout: std::time::Duration) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+    E: std::fmt::Display,
+{
+    tokio::time::timeout(timeout, send)
+        .await
+        .map_err(|_| {
+            format!(
+                "Failed to start download: no response for {} seconds",
+                timeout.as_secs()
+            )
+        })?
+        .map_err(|e| format!("Failed to start download: {}", e))
 }
 
 async fn write_download_response(
@@ -1660,6 +1682,55 @@ mod tests {
 
         let error = result.expect_err("a stall is a failed download");
         assert!(error.contains("Download stalled"), "{error}");
+    }
+
+    /// A server that accepts the connection and never answers used to keep
+    /// the download waiting for headers forever.
+    #[tokio::test]
+    async fn a_server_that_never_answers_fails_the_download() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!(
+            "http://{}/Ceiling-Setup.exe",
+            listener.local_addr().unwrap()
+        );
+        // Accept and hold the connection without ever writing a response.
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("accept");
+            std::future::pending::<()>().await;
+            drop(socket);
+        });
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            await_response_headers(
+                update_http_client().unwrap().get(&url).send(),
+                std::time::Duration::from_millis(200),
+            ),
+        )
+        .await
+        .expect("the header wait must end on its own deadline");
+        server.abort();
+
+        let error = result.expect_err("no response is a failed download");
+        assert!(error.contains("no response for"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn response_headers_that_arrive_in_time_pass_through() {
+        let value = await_response_headers(
+            async { Ok::<_, String>(7) },
+            std::time::Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(value, Ok(7));
+        let error = await_response_headers(
+            async { Err::<u8, _>("refused") },
+            std::time::Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(error, Err("Failed to start download: refused".to_string()));
     }
 
     #[tokio::test]

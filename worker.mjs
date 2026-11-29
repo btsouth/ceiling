@@ -513,13 +513,8 @@ function fromOwnOrigin(request) {
 async function readJsonObject(request, maxBytes = MAX_JSON_BODY_BYTES) {
   const declared = Number(request.headers.get("Content-Length"));
   if (Number.isFinite(declared) && declared > maxBytes) return null;
-  let text;
-  try {
-    text = await request.text();
-  } catch {
-    return null;
-  }
-  if (text.length > maxBytes) return null;
+  const text = await readBodyText(request, maxBytes);
+  if (text === null) return null;
   let value;
   try {
     value = JSON.parse(text);
@@ -527,6 +522,36 @@ async function readJsonObject(request, maxBytes = MAX_JSON_BODY_BYTES) {
     return null;
   }
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+
+// Read the body as text, stopping as soon as it passes `maxBytes`. A body sent
+// without Content-Length used to be buffered whole before the size check ran.
+async function readBodyText(request, maxBytes) {
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return null;
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(bytes);
 }
 
 export function safePath(value) {

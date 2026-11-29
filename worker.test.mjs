@@ -307,6 +307,52 @@ async function postEvent(body, headers = {}) {
   }
 }
 
+test("an oversized body without Content-Length is cut off while it is read", async () => {
+  // 256 KiB in 1 KiB chunks. Reading stops a few chunks past the 4 KiB limit
+  // instead of buffering the whole body first.
+  let pulled = 0;
+  let cancelled = false;
+  const body = new ReadableStream({
+    pull(controller) {
+      if (pulled === 256) {
+        controller.close();
+        return;
+      }
+      pulled += 1;
+      controller.enqueue(new TextEncoder().encode("x".repeat(1024)));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const forwarded = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    forwarded.push(String(url));
+    return new Response(null, { status: 200 });
+  };
+  try {
+    const request = new Request("https://ceiling.win/api/events", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: "https://ceiling.win" },
+      body,
+      duplex: "half",
+    });
+    assert.equal(request.headers.get("Content-Length"), null);
+    const response = await worker.fetch(
+      request,
+      { POSTHOG_PUBLIC_KEY: "phc_test", ANALYTICS_SALT: "test-salt" },
+      { waitUntil() {} },
+    );
+    assert.equal(response.status, 204);
+    assert.equal(forwarded.length, 0);
+    assert.equal(cancelled, true, "the reader is cancelled once over the limit");
+    assert.ok(pulled < 16, `read ${pulled} KiB of an oversized body`);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("a valid event is forwarded once analytics is configured", async () => {
   const { response, forwarded } = await postEvent(
     JSON.stringify({ event: "download_clicked", pathname: "/", asset: "installer", release: "v1.5.53" }),

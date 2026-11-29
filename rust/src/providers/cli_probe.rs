@@ -161,35 +161,19 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_timed_out_probe_takes_its_grandchild_with_it() {
+        use crate::host::process_tree::test_support;
+
         let temp = tempfile::tempdir().expect("temp dir");
         let pid_file = temp.path().join("grandchild.pid");
         let mut command = Command::new("sh");
-        command.arg("-c").arg(format!(
-            "sleep 120 & echo $! > '{}'; wait",
-            pid_file.display()
-        ));
+        command
+            .arg("-c")
+            .arg(test_support::grandchild_script(&pid_file));
 
         let output = output_with_timeout(&mut command, Duration::from_secs(3));
         assert!(output.is_none(), "the probe must time out");
-
-        let grandchild: u32 = std::fs::read_to_string(&pid_file)
-            .expect("the shell started its child before the deadline")
-            .trim()
-            .parse()
-            .expect("pid");
-        let still_running = || match std::fs::read_to_string(format!("/proc/{grandchild}/stat")) {
-            // A zombie waiting to be reaped is not running.
-            Ok(stat) => !stat
-                .rsplit_once(')')
-                .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
-            Err(_) => false,
-        };
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while still_running() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-        }
         assert!(
-            !still_running(),
+            test_support::grandchild_exits(&pid_file),
             "the grandchild outlived the timed-out probe"
         );
     }

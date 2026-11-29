@@ -95,6 +95,40 @@ fn process_group_target(pid: u32) -> Option<i32> {
 #[cfg(not(any(unix, windows)))]
 pub(crate) fn kill_tree(_pid: u32) {}
 
+/// Helpers for tests that check a timeout takes a grandchild with it.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod test_support {
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    /// `sh -c` script that starts `sleep 120` in the background, writes its
+    /// pid to `pid_file`, and waits on it.
+    pub(crate) fn grandchild_script(pid_file: &Path) -> String {
+        format!("sleep 120 & echo $! > '{}'; wait", pid_file.display())
+    }
+
+    /// Read the grandchild pid and wait up to 20s for it to exit. True when it
+    /// is gone (a zombie waiting to be reaped counts as gone).
+    pub(crate) fn grandchild_exits(pid_file: &Path) -> bool {
+        let pid: u32 = std::fs::read_to_string(pid_file)
+            .expect("the shell started its child before the deadline")
+            .trim()
+            .parse()
+            .expect("pid");
+        let running = || match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => !stat
+                .rsplit_once(')')
+                .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
+            Err(_) => false,
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while running() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        !running()
+    }
+}
+
 #[cfg(all(test, any(target_os = "linux", windows)))]
 mod tests {
     use super::*;
