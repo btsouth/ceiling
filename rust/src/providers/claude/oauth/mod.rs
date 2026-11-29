@@ -350,7 +350,13 @@ impl ClaudeOAuthFetcher {
                     &source,
                     &source_holds,
                 );
-                Self::settle_refreshed(&source, refreshed, &source_holds, persisted)
+                Self::settle_refreshed(
+                    &source,
+                    refreshed,
+                    &source_holds,
+                    persisted,
+                    pending.as_ref().map(|(held, _)| held),
+                )
             }
             Err(err) => {
                 tracing::debug!("Claude OAuth token refresh failed: {err}");
@@ -361,12 +367,22 @@ impl ClaudeOAuthFetcher {
 
     /// Record the outcome of saving a just-rotated token and return the
     /// credentials this poll should use.
+    ///
+    /// `superseded` is the pending unsaved token this exchange started from,
+    /// if any. Once the source has been written, it is retired and must not
+    /// be picked over the saved credentials on a later poll.
     fn settle_refreshed(
         source: &credentials_store::CredentialSource,
         refreshed: ClaudeOAuthCredentials,
         exchanged_refresh_token: &str,
         persisted: Result<Option<ClaudeOAuthCredentials>, ProviderError>,
+        superseded: Option<&ClaudeOAuthCredentials>,
     ) -> ClaudeOAuthCredentials {
+        if persisted.is_ok()
+            && let Some(superseded) = superseded
+        {
+            credentials_store::drop_superseded_pending(source, superseded);
+        }
         match persisted {
             Ok(Some(live)) => {
                 tracing::debug!(
@@ -706,6 +722,7 @@ mod tests {
             Err(crate::core::ProviderError::OAuth(
                 "lock timeout".to_string(),
             )),
+            None,
         );
 
         assert_eq!(used.access_token, "unsaved-access");
@@ -729,6 +746,7 @@ mod tests {
             rotated_credentials("saved-access"),
             "old-refresh",
             Ok(None),
+            None,
         );
 
         assert_eq!(used.access_token, "saved-access");
@@ -738,6 +756,54 @@ mod tests {
             "old-access",
             "nothing was pending, so the file is left alone"
         );
+    }
+
+    /// A refresh made from a pending unsaved token that then saved left the
+    /// pending entry behind. If its retry failed, the next poll picked those
+    /// retired credentials over the saved ones.
+    #[test]
+    fn a_saved_rotation_drops_the_pending_token_it_superseded() {
+        use super::credentials_store::{self, CredentialSource};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = CredentialSource::File(write_credentials_file(dir.path()));
+        let held = rotated_credentials("held-access");
+        credentials_store::mark_persist_pending(&source, &held, "old-refresh");
+
+        // A failed save keeps something pending.
+        ClaudeOAuthFetcher::settle_refreshed(
+            &source,
+            rotated_credentials("unsaved-access"),
+            "old-refresh",
+            Err(crate::core::ProviderError::OAuth(
+                "lock timeout".to_string(),
+            )),
+            Some(&held),
+        );
+        assert!(credentials_store::pending_persist(&source).is_some());
+
+        // A newer pending entry is not the one this exchange superseded.
+        credentials_store::mark_persist_pending(&source, &held, "old-refresh");
+        let newer = rotated_credentials("newer-access");
+        credentials_store::mark_persist_pending(&source, &newer, "old-refresh");
+        ClaudeOAuthFetcher::settle_refreshed(
+            &source,
+            rotated_credentials("saved-access"),
+            "old-refresh",
+            Ok(None),
+            Some(&held),
+        );
+        assert!(credentials_store::pending_persist(&source).is_some());
+
+        credentials_store::mark_persist_pending(&source, &held, "old-refresh");
+        ClaudeOAuthFetcher::settle_refreshed(
+            &source,
+            rotated_credentials("saved-access"),
+            "old-refresh",
+            Ok(None),
+            Some(&held),
+        );
+        assert!(credentials_store::pending_persist(&source).is_none());
     }
 
     /// Another process rotated the token first: its tokens are the ones to
@@ -755,6 +821,7 @@ mod tests {
             rotated_credentials("our-access"),
             "old-refresh",
             Ok(Some(live)),
+            None,
         );
 
         assert_eq!(used.access_token, "their-access");

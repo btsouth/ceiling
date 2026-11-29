@@ -179,10 +179,20 @@ pub(super) fn retry_pending_persist(source: &CredentialSource) {
 
 /// Drop the pending entry, unless a newer rotation replaced it meanwhile.
 fn clear_pending_persist(source: &CredentialSource, settled: &PendingPersist) {
+    drop_superseded_pending(source, &settled.refreshed);
+}
+
+/// Forget the pending save of `superseded` once a later rotation for the same
+/// source was saved: that rotation exchanged the pending refresh token, so the
+/// pending credentials are retired. A newer pending entry is kept.
+pub(super) fn drop_superseded_pending(
+    source: &CredentialSource,
+    superseded: &ClaudeOAuthCredentials,
+) {
     if let Ok(mut guard) = pending_persists().lock()
         && guard
             .get(source)
-            .is_some_and(|current| current.refreshed.access_token == settled.refreshed.access_token)
+            .is_some_and(|current| current.refreshed.access_token == superseded.access_token)
     {
         guard.remove(source);
     }
