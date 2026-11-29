@@ -102,39 +102,6 @@ bad line
     }
 
     #[test]
-    fn tailscale_parser_returns_online_peer_dns_names() {
-        let json = r#"{
-            "Self": {"DNSName": "this-pc.tailnet.ts.net."},
-            "Peer": {
-                "one": {"DNSName": "devbox.tailnet.ts.net.", "Online": true},
-                "two": {"DNSName": "offline.tailnet.ts.net.", "Online": false},
-                "three": {"DNSName": "", "Online": true}
-            }
-        }"#;
-
-        assert_eq!(
-            TailscaleStatusParser::hosts(json).unwrap(),
-            vec!["devbox.tailnet.ts.net"]
-        );
-    }
-
-    #[test]
-    fn tailscale_parser_rejects_malformed_json() {
-        assert!(TailscaleStatusParser::hosts("{").is_err());
-    }
-
-    #[test]
-    fn automatic_and_manual_hosts_are_validated_and_deduplicated() {
-        assert_eq!(
-            RemoteSessionFetcher::merge_hosts(
-                &["manual".into(), "DEVBOX.tailnet.ts.net".into()],
-                &["devbox.tailnet.ts.net".into(), "-unsafe".into()],
-            ),
-            vec!["manual", "DEVBOX.tailnet.ts.net"]
-        );
-    }
-
-    #[test]
     fn codex_rollout_parser_reads_first_line_metadata() {
         let metadata = CodexRolloutFirstLineParser::parse(
             r#"{"type":"session_meta","payload":{"session_id":"abc","cwd":"C:\\work\\proj","originator":"codex_exec","source":"cli"}}"#,
@@ -421,6 +388,94 @@ bad line
                 .count(),
             2
         );
+    }
+
+    #[tokio::test]
+    async fn ssh_host_fan_out_is_bounded() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let hosts = (0..12).map(|index| format!("host-{index}")).collect::<Vec<_>>();
+
+        let results = RemoteSessionFetcher::fetch_hosts_with(&hosts, |host| {
+            let in_flight = Arc::clone(&in_flight);
+            let peak = Arc::clone(&peak);
+            async move {
+                let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                AgentSessionHostResult::success(host, Vec::new())
+            }
+        })
+        .await;
+
+        assert_eq!(results.len(), 12);
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            RemoteSessionFetcher::MAX_CONCURRENT_HOSTS,
+            "hosts run concurrently, but never more than the cap at once"
+        );
+    }
+
+    /// Discovery used to add every online Tailscale peer to the SSH list. Only
+    /// hosts the user typed into Settings may be contacted.
+    #[tokio::test]
+    async fn discovery_contacts_only_the_configured_ssh_hosts() {
+        let contacted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&contacted);
+
+        let result = AgentSessionDiscovery::default()
+            .scan_with(
+                AgentSessionDiscoveryMode::Enabled {
+                    ssh_hosts: vec!["user@devbox".to_string(), "buildbox".to_string()],
+                },
+                |hosts| async move {
+                    recorder.lock().unwrap().extend(hosts.iter().cloned());
+                    hosts
+                        .into_iter()
+                        .map(|host| AgentSessionHostResult::success(host, Vec::new()))
+                        .collect()
+                },
+            )
+            .await;
+
+        assert_eq!(
+            *contacted.lock().unwrap(),
+            vec!["user@devbox".to_string(), "buildbox".to_string()]
+        );
+        let AgentSessionDiscoveryResult::Hosts(hosts) = result else {
+            panic!("enabled discovery returns hosts");
+        };
+        // The local machine plus exactly the two configured hosts.
+        assert_eq!(hosts.len(), 3);
+        assert_eq!(
+            hosts[1..]
+                .iter()
+                .map(|host| host.host.as_str())
+                .collect::<Vec<_>>(),
+            vec!["user@devbox", "buildbox"]
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_without_ssh_hosts_stays_on_this_machine() {
+        let result = AgentSessionDiscovery::default()
+            .scan_with(
+                AgentSessionDiscoveryMode::Enabled {
+                    ssh_hosts: Vec::new(),
+                },
+                |hosts| async move {
+                    panic!("no remote host may be contacted, got {hosts:?}");
+                },
+            )
+            .await;
+
+        let AgentSessionDiscoveryResult::Hosts(hosts) = result else {
+            panic!("enabled discovery returns hosts");
+        };
+        assert_eq!(hosts.len(), 1, "only the local machine is scanned");
     }
 
     #[tokio::test]

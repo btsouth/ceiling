@@ -1,6 +1,6 @@
 use crate::host::{CommandError, CommandOptions, CommandRunner};
 use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate, Utc};
-use futures::future::join_all;
+use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -261,7 +261,6 @@ pub struct AgentSessionCorrelation;
 pub struct RemoteSessionFetcher {
     pub per_host_timeout: Duration,
 }
-pub struct TailscaleStatusParser;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaudeTranscriptMetadata {
@@ -710,6 +709,8 @@ impl LocalAgentSessionScanner {
 impl RemoteSessionFetcher {
     const BUNDLED_CLI_FALLBACK: &'static str =
         "/Applications/CodexBar.app/Contents/Helpers/CodexBarCLI";
+    /// How many SSH hosts are contacted at the same time.
+    const MAX_CONCURRENT_HOSTS: usize = 4;
 
     pub fn new(per_host_timeout: Duration) -> Self {
         Self { per_host_timeout }
@@ -746,30 +747,6 @@ impl RemoteSessionFetcher {
                 .cmp(&rhs.host.to_ascii_lowercase())
         });
         results
-    }
-
-    async fn tailscale_hosts() -> Result<Vec<String>, String> {
-        let options = CommandOptions {
-            timeout: Duration::from_secs(5),
-            initial_delay: Duration::ZERO,
-            extra_args: vec!["status".to_string(), "--json".to_string()],
-            ..CommandOptions::default()
-        };
-        match CommandRunner::new().run_async("tailscale", None, &options).await {
-            Err(CommandError::BinaryNotFound(_)) => Ok(Vec::new()),
-            Err(_) => Err(
-                "Unable to query Tailscale peers; manual SSH hosts are still available.".to_string(),
-            ),
-            Ok(result) if result.exit_code == Some(0) && !result.timed_out => {
-                TailscaleStatusParser::hosts(&result.text).map_err(|_| {
-                    "Tailscale returned an invalid status response; manual SSH hosts are still available."
-                        .to_string()
-                })
-            }
-            Ok(_) => Err(
-                "Tailscale status failed; manual SSH hosts are still available.".to_string(),
-            ),
-        }
     }
 
     async fn fetch_host(host: String, timeout: Duration) -> AgentSessionHostResult {
@@ -844,7 +821,12 @@ impl RemoteSessionFetcher {
         F: Fn(String) -> Fut + Clone,
         Fut: Future<Output = AgentSessionHostResult>,
     {
-        let mut results = join_all(hosts.iter().cloned().map(|host| fetch.clone()(host))).await;
+        // Bounded so a long host list cannot start one ssh process per host
+        // at once.
+        let mut results = stream::iter(hosts.iter().cloned().map(|host| fetch.clone()(host)))
+            .buffer_unordered(Self::MAX_CONCURRENT_HOSTS)
+            .collect::<Vec<_>>()
+            .await;
         results.sort_by(|lhs, rhs| {
             lhs.host
                 .to_ascii_lowercase()
@@ -884,10 +866,6 @@ impl RemoteSessionFetcher {
         }
 
         sanitized
-    }
-
-    pub fn merge_hosts(manual: &[String], automatic: &[String]) -> Vec<String> {
-        Self::sanitized_hosts(&manual.iter().chain(automatic).cloned().collect::<Vec<_>>())
     }
 
     pub fn validate_host(host: &str) -> Result<String, String> {
@@ -938,21 +916,35 @@ impl AgentSessionDiscovery {
         Self { local, remote }
     }
 
+    /// Scan this machine and the SSH hosts the user listed in Settings.
+    ///
+    /// Remote discovery is limited to those hosts. Nothing is discovered from
+    /// the network (Tailscale peers, mDNS, known_hosts): an SSH login runs a
+    /// command on the target, so it must be a machine the user named.
     pub async fn scan(&self, mode: AgentSessionDiscoveryMode) -> AgentSessionDiscoveryResult {
+        self.scan_with(mode, |hosts| async move { self.remote.fetch(&hosts).await })
+            .await
+    }
+
+    async fn scan_with<F, Fut>(
+        &self,
+        mode: AgentSessionDiscoveryMode,
+        fetch_remote: F,
+    ) -> AgentSessionDiscoveryResult
+    where
+        F: FnOnce(Vec<String>) -> Fut,
+        Fut: Future<Output = Vec<AgentSessionHostResult>>,
+    {
         let AgentSessionDiscoveryMode::Enabled { ssh_hosts } = mode else {
             return AgentSessionDiscoveryResult::Disabled;
         };
-        let (local, automatic) =
-            tokio::join!(self.local.scan(), RemoteSessionFetcher::tailscale_hosts());
-        let (automatic_hosts, tailscale_error) = match automatic {
-            Ok(hosts) => (hosts, None),
-            Err(error) => (Vec::new(), Some(error)),
-        };
-        let merged_hosts = RemoteSessionFetcher::merge_hosts(&ssh_hosts, &automatic_hosts);
-        let mut remote = self.remote.fetch(&merged_hosts).await;
-        if let Some(error) = tailscale_error {
-            remote.push(AgentSessionHostResult::failed("tailscale", error));
-        }
+        let (local, remote) = tokio::join!(self.local.scan(), async {
+            if ssh_hosts.is_empty() {
+                Vec::new()
+            } else {
+                fetch_remote(ssh_hosts).await
+            }
+        });
         let mut hosts = Vec::with_capacity(remote.len() + 1);
         hosts.push(local);
         hosts.extend(remote);
