@@ -77,11 +77,15 @@ pub(crate) async fn run_update_check_reporting(
     state: &Mutex<AppState>,
     origin: CheckOrigin,
 ) -> Result<(UpdateStatePayload, CheckCompletion), String> {
-    // Skip only in-flight work. Ready still re-checks so About/tray are not a
-    // silent no-op; a "still latest" result restores Ready and the installer.
+    // Skip in-flight work. A check the user starts while Ready still runs so
+    // About/tray are not a silent no-op; a "still latest" result restores Ready
+    // and the installer. The background schedule leaves a staged installer
+    // alone: re-checking would flip the banner to Checking and, if the user
+    // quit at that moment, install-on-quit would see no Ready update.
     let before = {
         let mut guard = state.lock().map_err(|e| e.to_string())?;
-        if guard.update_apply_in_flight || should_skip_update_check(&guard.update_state) {
+        if guard.update_apply_in_flight || should_skip_update_check(&guard.update_state, origin)
+        {
             return Ok((guard.update_payload(), CheckCompletion::Skipped));
         }
         let before = SlotBeforeCheck {
@@ -213,8 +217,12 @@ fn without_dismissed_release(result: CheckResult, dismissed_version: Option<&str
     }
 }
 
-fn should_skip_update_check(state: &UpdateState) -> bool {
-    matches!(state, UpdateState::Checking | UpdateState::Downloading(_))
+fn should_skip_update_check(state: &UpdateState, origin: CheckOrigin) -> bool {
+    match state {
+        UpdateState::Checking | UpdateState::Downloading(_) => true,
+        UpdateState::Ready => origin == CheckOrigin::Scheduled,
+        _ => false,
+    }
 }
 
 struct AppliedCheck {
@@ -699,17 +707,37 @@ mod tests {
     }
 
     #[test]
-    fn ready_check_is_not_skipped() {
-        assert!(!should_skip_update_check(&UpdateState::Ready));
-        assert!(should_skip_update_check(&UpdateState::Checking));
-        assert!(should_skip_update_check(&UpdateState::Downloading(0.5)));
-        assert!(!should_skip_update_check(&UpdateState::Idle));
-        assert!(!should_skip_update_check(&UpdateState::Error(
-            "GitHub did not return a release.".to_string()
-        )));
-        assert!(!should_skip_update_check(&UpdateState::Available(
-            "v99.0.0".to_string()
-        )));
+    fn ready_check_is_not_skipped_for_the_user() {
+        let user = CheckOrigin::User;
+        assert!(!should_skip_update_check(&UpdateState::Ready, user));
+        assert!(should_skip_update_check(&UpdateState::Checking, user));
+        assert!(should_skip_update_check(
+            &UpdateState::Downloading(0.5),
+            user
+        ));
+        assert!(!should_skip_update_check(&UpdateState::Idle, user));
+        assert!(!should_skip_update_check(
+            &UpdateState::Error("GitHub did not return a release.".to_string()),
+            user
+        ));
+        assert!(!should_skip_update_check(
+            &UpdateState::Available("v99.0.0".to_string()),
+            user
+        ));
+    }
+
+    /// A scheduled check must not take the slot from a staged installer, or a
+    /// quit during the check would skip install-on-quit.
+    #[test]
+    fn scheduled_check_leaves_a_staged_installer_alone() {
+        let scheduled = CheckOrigin::Scheduled;
+        assert!(should_skip_update_check(&UpdateState::Ready, scheduled));
+        assert!(should_skip_update_check(&UpdateState::Checking, scheduled));
+        assert!(!should_skip_update_check(&UpdateState::Idle, scheduled));
+        assert!(!should_skip_update_check(
+            &UpdateState::Available("v99.0.0".to_string()),
+            scheduled
+        ));
     }
 
     #[test]
@@ -745,7 +773,10 @@ mod tests {
             other => panic!("expected Ready, got {other:?}"),
         }
         assert!(matches!(state.update_state, UpdateState::Downloading(_)));
-        assert!(should_skip_update_check(&state.update_state));
+        assert!(should_skip_update_check(
+            &state.update_state,
+            CheckOrigin::User
+        ));
         assert_eq!(
             state.update_info.as_ref().map(|item| item.version.as_str()),
             Some("v1.5.35")

@@ -47,6 +47,10 @@ pub struct PowerToysProviderSnapshot {
     top_model: Option<String>,
     updated_at: String,
     error: Option<String>,
+    /// The latest refresh failed and these numbers are the last reading that
+    /// succeeded (`updated_at` is when that was). `stale_error` says why.
+    stale: bool,
+    stale_error: Option<String>,
 }
 
 #[cfg(not(windows))]
@@ -79,7 +83,11 @@ pub fn snapshot(app: &tauri::AppHandle) -> PowerToysSnapshot {
 fn provider_snapshot(provider: ProviderUsageSnapshot) -> PowerToysProviderSnapshot {
     let local_usage = cached_local_usage(&provider.provider_id);
     let status_text = status_text(&provider);
-    let subtitle = provider_subtitle(&provider, local_usage.as_ref());
+    let stale = provider.is_retained_after_failure();
+    let subtitle = stale_subtitle(
+        stale,
+        provider_subtitle(&provider, local_usage.as_ref()),
+    );
 
     PowerToysProviderSnapshot {
         id: provider.provider_id,
@@ -105,7 +113,21 @@ fn provider_snapshot(provider: ProviderUsageSnapshot) -> PowerToysProviderSnapsh
         top_model: local_usage.and_then(|summary| summary.top_model),
         updated_at: provider.updated_at,
         error: provider.error,
+        stale,
+        stale_error: provider.stale_error,
     }
+}
+
+/// Lead the subtitle with "Stale" for a kept reading, so a launcher that only
+/// shows the text still tells old numbers from live ones.
+fn stale_subtitle(stale: bool, subtitle: Option<String>) -> Option<String> {
+    if !stale {
+        return subtitle;
+    }
+    Some(match subtitle {
+        Some(text) => format!("Stale · {text}"),
+        None => "Stale".to_string(),
+    })
 }
 
 /// Headline for the primary window.
@@ -298,6 +320,40 @@ mod tests {
             .inactive_rate_windows
             .push(inactive_row("cursor-monthly", "notEnforced"));
         assert_eq!(status_text(&not_enforced), "not enforced");
+    }
+
+    #[test]
+    fn a_kept_reading_is_marked_stale() {
+        let mut kept = snapshot_with_primary(rate_window(42.0));
+        kept.stale_error = Some("Timeout".to_string());
+        let entry = provider_snapshot(kept);
+        assert!(entry.stale);
+        assert_eq!(entry.stale_error.as_deref(), Some("Timeout"));
+        assert_eq!(entry.status_text, "42%");
+        assert!(
+            entry.subtitle.as_deref().is_some_and(|s| s.starts_with("Stale")),
+            "{:?}",
+            entry.subtitle
+        );
+
+        let live = provider_snapshot(snapshot_with_primary(rate_window(42.0)));
+        assert!(!live.stale);
+        assert!(live.stale_error.is_none());
+        assert!(!live.subtitle.as_deref().unwrap_or("").starts_with("Stale"));
+    }
+
+    #[test]
+    fn stale_subtitle_prefixes_or_stands_alone() {
+        assert_eq!(
+            stale_subtitle(true, Some("Weekly 40%".to_string())).as_deref(),
+            Some("Stale · Weekly 40%")
+        );
+        assert_eq!(stale_subtitle(true, None).as_deref(), Some("Stale"));
+        assert_eq!(
+            stale_subtitle(false, Some("Weekly 40%".to_string())).as_deref(),
+            Some("Weekly 40%")
+        );
+        assert_eq!(stale_subtitle(false, None), None);
     }
 
     #[test]

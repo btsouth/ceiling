@@ -280,12 +280,20 @@ impl ClaudeOAuthFetcher {
         // when Ceiling exits.
         credentials_store::retry_pending_persist(&source);
 
+        // Still unsaved after the retry: the source holds a refresh token
+        // Claude already retired, so the only live one is in memory. Refresh
+        // from it, and keep guarding the save on the token the source holds.
+        let pending = credentials_store::pending_persist(&source);
+
         // Prefer an in-memory refreshed token if it is fresher than what we just
         // read from disk (covers a prior persist that failed to write). Scoped
         // to this credential's own source so a refresh cached for one source
         // (e.g. the credentials file) never shadows another (e.g. an
         // environment-provided token).
-        if let Some(cached) = credentials_store::cached_refreshed_if_fresher(&source, &credentials)
+        if let Some((held, _)) = &pending {
+            credentials = held.clone();
+        } else if let Some(cached) =
+            credentials_store::cached_refreshed_if_fresher(&source, &credentials)
         {
             credentials = cached;
         }
@@ -297,8 +305,11 @@ impl ClaudeOAuthFetcher {
         // The credentials file is shared with the Claude Code CLI, which also
         // refreshes it. Re-read right before hitting the network: if the CLI (or
         // a concurrent poll) already refreshed the on-disk token, adopt it rather
-        // than rotating a second refresh token against the same account.
-        if let Ok((disk, disk_source)) = credentials_store::load_credentials(self.config_dir()) {
+        // than rotating a second refresh token against the same account. Not
+        // while a save is pending: the disk copy is the retired token.
+        if pending.is_none()
+            && let Ok((disk, disk_source)) = credentials_store::load_credentials(self.config_dir())
+        {
             if !disk.is_expired() {
                 credentials_store::store_refreshed(&disk_source, &disk);
                 return disk;
@@ -324,6 +335,11 @@ impl ClaudeOAuthFetcher {
             return credentials;
         }
 
+        // The save guard compares against what the source holds. Normally that
+        // is the token being exchanged; with a pending save it is the older
+        // token the pending one replaced.
+        let source_holds = save_guard_token(pending.as_ref(), &refresh_token);
+
         match refresh::refresh_access_token(&self.client, &refresh_token, &credentials).await {
             Ok(refreshed) => {
                 // Persist before caching. If another process rotated the token
@@ -332,9 +348,9 @@ impl ClaudeOAuthFetcher {
                 let persisted = credentials_store::persist_refreshed_for_source(
                     &refreshed,
                     &source,
-                    &refresh_token,
+                    &source_holds,
                 );
-                Self::settle_refreshed(&source, refreshed, &refresh_token, persisted)
+                Self::settle_refreshed(&source, refreshed, &source_holds, persisted)
             }
             Err(err) => {
                 tracing::debug!("Claude OAuth token refresh failed: {err}");
@@ -602,11 +618,23 @@ fn format_reset_date(date: DateTime<Utc>) -> String {
     date.format("%b %-d at %-I:%M%p").to_string()
 }
 
+/// The refresh token a source is expected to hold when a rotated token is
+/// written back to it.
+fn save_guard_token(
+    pending: Option<&(ClaudeOAuthCredentials, String)>,
+    exchanged_refresh_token: &str,
+) -> String {
+    match pending {
+        Some((_, source_holds)) => source_holds.clone(),
+        None => exchanged_refresh_token.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         ClaudeOAuthCredentials, ClaudeOAuthFetcher, OAuthUsageResponse, UsageWindow,
-        UtilizationScale,
+        UtilizationScale, save_guard_token,
     };
     use chrono::{Duration as ChronoDuration, TimeZone, Utc};
     use reqwest::header::HeaderValue;
@@ -760,6 +788,54 @@ mod tests {
 
         assert_eq!(used.access_token, "unsaved-access");
         assert_eq!(access_token_on_disk(&path), "unsaved-access");
+    }
+
+    /// While a rotated token waits to be saved, the disk still holds the
+    /// retired one. Re-reading it would hand this poll a token Claude already
+    /// revoked, so the pending in-memory token must win even once it expires.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pending_save_refreshes_from_memory_not_the_retired_disk_token() {
+        use super::credentials_store::{self, CredentialSource};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_credentials_file(dir.path());
+        let source = CredentialSource::File(path.clone());
+        let mut held = rotated_credentials("unsaved-access");
+        held.expires_at = Some(Utc::now() - ChronoDuration::hours(1));
+        credentials_store::store_refreshed(&source, &held);
+        credentials_store::mark_persist_pending(&source, &held, "old-refresh");
+
+        // A directory that takes no new files: the retried save fails and no
+        // refresh is attempted, so the test never reaches the network.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::write(dir.path().join("probe"), b"x").is_ok() {
+            // Running as root ignores the mode bits; nothing to prove here.
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+
+        let on_disk = ClaudeOAuthCredentials {
+            access_token: "old-access".to_string(),
+            refresh_token: Some("old-refresh".to_string()),
+            ..test_credentials()
+        };
+        let used = ClaudeOAuthFetcher::with_config_dir(dir.path().to_path_buf())
+            .ensure_fresh_credentials(on_disk, source)
+            .await;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(used.access_token, "unsaved-access");
+        assert_eq!(used.refresh_token.as_deref(), Some("rotated-refresh"));
+        assert_eq!(access_token_on_disk(&path), "old-access");
+    }
+
+    #[test]
+    fn a_pending_save_guards_on_the_token_the_source_still_holds() {
+        let held = (rotated_credentials("unsaved-access"), "old-refresh".to_string());
+        assert_eq!(save_guard_token(Some(&held), "rotated-refresh"), "old-refresh");
+        assert_eq!(save_guard_token(None, "rotated-refresh"), "rotated-refresh");
     }
 
     #[test]

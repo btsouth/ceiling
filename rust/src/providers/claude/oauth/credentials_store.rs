@@ -123,6 +123,19 @@ pub(super) fn mark_persist_pending(
     }
 }
 
+/// The rotated token still waiting to be saved to `source`, and the refresh
+/// token the source itself still holds (already retired by Claude).
+pub(super) fn pending_persist(
+    source: &CredentialSource,
+) -> Option<(ClaudeOAuthCredentials, String)> {
+    let guard = pending_persists().lock().ok()?;
+    let pending = guard.get(source)?;
+    Some((
+        pending.refreshed.clone(),
+        pending.exchanged_refresh_token.clone(),
+    ))
+}
+
 #[cfg(test)]
 fn persist_is_pending(source: &CredentialSource) -> bool {
     pending_persists()
@@ -762,7 +775,8 @@ mod tests {
         cached_refreshed_if_fresher, can_persist_refreshed_for_source, credentials_path,
         credentials_path_from, disk_still_holds_exchanged_refresh, load_credentials,
         mark_persist_pending, merge_refreshed_credentials_json, parse_credentials_json,
-        persist_is_pending, persist_refreshed_credentials, persist_refreshed_for_source,
+        pending_persist, persist_is_pending, persist_refreshed_credentials,
+        persist_refreshed_for_source,
         retry_pending_persist, store_refreshed,
     };
     use crate::core::ProviderError;
@@ -917,12 +931,16 @@ mod tests {
         retry_pending_persist(&source);
         assert!(persist_is_pending(&source));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+        let (held, guard_token) = pending_persist(&source).expect("still pending");
+        assert_eq!(held.access_token, "pending-access");
+        assert_eq!(guard_token, "old-refresh");
 
         // The file is readable again and still holds the exchanged token.
         seed_credentials_file(dir.path());
         retry_pending_persist(&source);
 
         assert!(!persist_is_pending(&source));
+        assert!(pending_persist(&source).is_none());
         let root: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(root["claudeAiOauth"]["accessToken"], "pending-access");
