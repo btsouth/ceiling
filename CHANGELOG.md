@@ -1,5 +1,24 @@
 # Changelog
 
+## [Ceiling] 1.5.54 - 2026-11-29
+
+Update checks keep running in the background, a failed refresh keeps your last good reading marked as stale, and agent session discovery only contacts the SSH hosts you list.
+
+### Changed
+- **Agent session discovery only contacts your listed SSH hosts.** Ceiling no longer connects to every online Tailscale device. It checks only the hosts in the SSH hosts setting, four at a time. If you relied on devices being found automatically, add them to that setting.
+
+### Fixed
+- **Update checks keep running.** Ceiling now checks for updates every 6 hours and retries after a failure, instead of checking once at startup. A stalled download now fails after 60 seconds instead of hanging.
+- **Install on quit works from the tray menu.** Quit from the tray now installs a downloaded update the same way the Quit command does, and a dismissed update is not announced again by background checks.
+- **A failed refresh keeps your last reading.** When a provider fails to refresh, its last good reading stays for up to 24 hours, marked as stale with the reason, instead of being replaced by an error. The flyout, float bar and strip show which readings are stale, and the dashboard footer says when the last fetch failed.
+- **Clearer tray tooltip.** The tray tooltip shows one line per provider with the same window and account as the strip, and names the state instead of showing 0% or 100%.
+- **Claude stays signed in when saving a refreshed token fails.** Ceiling keeps the new token and retries the save on each refresh.
+- **PowerToys shows unavailable instead of 0%** for a window it could not measure, and shows reset times in local time.
+- **Reset countdown refreshes stay accurate** after the computer wakes from sleep.
+- **Timed out CLI checks are cleaned up fully,** including any processes they started.
+- **Ollama usage no longer crashes** on some non English text.
+- **The strip controls in Settings work** when only the float bar is turned on.
+
 ## [Ceiling] 1.5.53 - 2026-11-27
 
 Antigravity now uses Google's official read-only `agy` CLI exclusively, Gemini Code Assist and Claude Code session handling are safer, and desktop startup, token accounts, updater selection, and Settings error handling are hardened.
