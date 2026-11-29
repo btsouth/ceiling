@@ -6,10 +6,22 @@ const VISITOR_ID_ROTATION_MS = 30 * 24 * 60 * 60 * 1000;
 const ALLOWED_EVENTS = new Set(["$pageview", "download_clicked", "github_clicked"]);
 const LATEST_RELEASE_PAGE = `https://github.com/${REPO}/releases/latest`;
 const PUBLIC_HOST = "ceiling.win";
+const MAX_JSON_BODY_BYTES = 4096;
 const DOWNLOAD_ROUTES = {
-  "/download": /-Setup\.exe$/i,
-  "/download/portable": /-portable\.exe$/i,
+  "/download": isInstallerAsset,
+  "/download/portable": isPortableAsset,
 };
+
+// The Microsoft Store bundle is also named "-Setup.exe" (Ceiling-X-Store-Setup.exe).
+// It is the Store submission, not the installer people should download, so it
+// must never satisfy the installer route whatever order GitHub lists assets in.
+export function isInstallerAsset(name) {
+  return /-Setup\.exe$/i.test(name) && !/-Store-Setup\.exe$/i.test(name);
+}
+
+export function isPortableAsset(name) {
+  return /-portable\.exe$/i.test(name);
+}
 
 export default {
   async fetch(request, env, ctx) {
@@ -56,9 +68,9 @@ export default {
 
     if (url.pathname.startsWith("/_private/")) return new Response("Not found", { status: 404 });
 
-    const downloadPattern = DOWNLOAD_ROUTES[url.pathname.replace(/\/+$/, "") || "/"];
-    if (downloadPattern) {
-      const target = await latestAssetUrl(downloadPattern, env, ctx).catch(() => LATEST_RELEASE_PAGE);
+    const matchesDownload = DOWNLOAD_ROUTES[url.pathname.replace(/\/+$/, "") || "/"];
+    if (matchesDownload) {
+      const target = await latestAssetUrl(matchesDownload, env, ctx).catch(() => LATEST_RELEASE_PAGE);
       return Response.redirect(target, 302);
     }
 
@@ -81,7 +93,7 @@ function publicAssetResponse(response) {
 // Resolve the newest signed installer at click time so the download button never
 // needs editing when a release ships. Cached at the edge; falls back to the
 // releases page on any error via the caller's catch.
-async function latestAssetUrl(pattern, env, ctx) {
+async function latestAssetUrl(matchesAsset, env, ctx) {
   const cache = caches.default;
   const cacheKey = new Request("https://ceiling.internal/latest-release-download-v1");
   let cached = await cache.match(cacheKey);
@@ -103,8 +115,8 @@ async function latestAssetUrl(pattern, env, ctx) {
     ctx.waitUntil(cache.put(cacheKey, store.clone()));
     data = JSON.parse(body);
   }
-  const asset = (data.assets || []).find((a) => pattern.test(a.name));
-  if (!asset) throw new Error("no matching asset");
+  const asset = (data?.assets || []).find((a) => matchesAsset(String(a?.name || "")));
+  if (!asset?.browser_download_url) throw new Error("no matching asset");
   return asset.browser_download_url;
 }
 
@@ -145,14 +157,13 @@ async function starCountResponse(env, ctx) {
 }
 
 async function captureEvent(request, env, ctx) {
-  if (!sameOrigin(request) || !isJson(request)) return new Response(null, { status: 204 });
+  // Browsers send Origin on every POST, so a request without one is a script,
+  // not a page view. Requiring it keeps the cheapest way of inflating the
+  // numbers out; real rate limiting belongs in a Cloudflare rule.
+  if (!fromOwnOrigin(request) || !isJson(request)) return new Response(null, { status: 204 });
 
-  let payload;
-  try {
-    payload = await request.json();
-  } catch {
-    return new Response(null, { status: 204 });
-  }
+  const payload = await readJsonObject(request);
+  if (!payload) return new Response(null, { status: 204 });
 
   const event = typeof payload.event === "string" ? payload.event : "";
   if (!ALLOWED_EVENTS.has(event) || !env.POSTHOG_PUBLIC_KEY || !env.ANALYTICS_SALT) {
@@ -191,12 +202,8 @@ async function captureEvent(request, env, ctx) {
 
 async function createSession(request, env) {
   if (!env.ADMIN_TOKEN || !sameOrigin(request) || !isJson(request)) return unauthorizedJson();
-  let body;
-  try {
-    body = await request.json();
-  } catch {
-    return unauthorizedJson();
-  }
+  const body = await readJsonObject(request);
+  if (!body) return unauthorizedJson();
   if (!(await secureEqual(String(body.token || ""), env.ADMIN_TOKEN))) return unauthorizedJson();
 
   return Response.json(
@@ -396,8 +403,8 @@ export function aggregateReleases(releases) {
       const downloads = numberValue(asset.download_count);
       releaseTotal += downloads;
       total += downloads;
-      if (/setup\.exe$/i.test(name)) installer += downloads;
-      if (/portable\.exe$/i.test(name)) portable += downloads;
+      if (isInstallerAsset(name)) installer += downloads;
+      if (isPortableAsset(name)) portable += downloads;
       assets.push({ name, downloads });
     }
     if (assets.length) {
@@ -494,6 +501,32 @@ function isJson(request) {
 function sameOrigin(request) {
   const origin = request.headers.get("Origin");
   return !origin || origin === new URL(request.url).origin;
+}
+
+function fromOwnOrigin(request) {
+  return request.headers.get("Origin") === new URL(request.url).origin;
+}
+
+// Read a small JSON request body that must be a plain object. Returns null for
+// anything else: `null`, arrays, strings and numbers all parse as valid JSON,
+// and reading a field off `null` used to throw and return a Worker 500.
+async function readJsonObject(request, maxBytes = MAX_JSON_BODY_BYTES) {
+  const declared = Number(request.headers.get("Content-Length"));
+  if (Number.isFinite(declared) && declared > maxBytes) return null;
+  let text;
+  try {
+    text = await request.text();
+  } catch {
+    return null;
+  }
+  if (text.length > maxBytes) return null;
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value : null;
 }
 
 export function safePath(value) {

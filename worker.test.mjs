@@ -5,6 +5,8 @@ import worker, {
   aggregateReleases,
   anonymousVisitorId,
   hasAdminSession,
+  isInstallerAsset,
+  isPortableAsset,
   safePath,
   sessionCookie,
 } from "./worker.mjs";
@@ -178,4 +180,186 @@ test("www requests redirect to the canonical host", async () => {
 
   assert.equal(response.status, 301);
   assert.equal(response.headers.get("Location"), "https://ceiling.win/privacy/?from=test");
+});
+
+test("the Store bundle is not the installer", () => {
+  assert.equal(isInstallerAsset("Ceiling-1.5.53-Setup.exe"), true);
+  assert.equal(isInstallerAsset("Ceiling-1.5.53-Store-Setup.exe"), false);
+  assert.equal(isInstallerAsset("ceiling-1.5.53-store-setup.EXE"), false);
+  assert.equal(isInstallerAsset("Ceiling-1.5.53-Setup.exe.sha256"), false);
+  assert.equal(isInstallerAsset("Ceiling-1.5.53-portable.exe"), false);
+  assert.equal(isPortableAsset("Ceiling-1.5.53-portable.exe"), true);
+  assert.equal(isPortableAsset("Ceiling-1.5.53-Setup.exe"), false);
+});
+
+test("aggregateReleases does not count the Store bundle as an installer download", () => {
+  const result = aggregateReleases([
+    {
+      tag_name: "v1.5.53",
+      assets: [
+        { name: "Ceiling-1.5.53-Store-Setup.exe", download_count: 100 },
+        { name: "Ceiling-1.5.53-Setup.exe", download_count: 14 },
+        { name: "Ceiling-1.5.53-portable.exe", download_count: 6 },
+      ],
+    },
+  ]);
+
+  assert.equal(result.installer, 14);
+  assert.equal(result.portable, 6);
+});
+
+// Runs the worker against a fake GitHub "latest release" with these assets.
+async function withLatestRelease(release, run) {
+  const store = new Map();
+  const originalCaches = globalThis.caches;
+  const originalFetch = globalThis.fetch;
+  globalThis.caches = {
+    default: {
+      match: async (request) => store.get(request.url)?.clone(),
+      put: async (request, response) => { store.set(request.url, response); },
+    },
+  };
+  globalThis.fetch = async () =>
+    release === null
+      ? new Response("rate limited", { status: 403 })
+      : new Response(JSON.stringify(release), { status: 200 });
+  try {
+    await run({ waitUntil(promise) { return promise; } });
+  } finally {
+    globalThis.fetch = originalFetch;
+    globalThis.caches = originalCaches;
+  }
+}
+
+function asset(name) {
+  return { name, browser_download_url: `https://github.com/btsouth/ceiling/releases/download/v1.5.53/${name}` };
+}
+
+test("/download serves the installer whatever order the assets are listed in", async () => {
+  const installer = asset("Ceiling-1.5.53-Setup.exe");
+  const storeBundle = asset("Ceiling-1.5.53-Store-Setup.exe");
+  const portable = asset("Ceiling-1.5.53-portable.exe");
+
+  for (const assets of [
+    [installer, storeBundle, portable],
+    [storeBundle, installer, portable],
+    [portable, storeBundle, installer],
+  ]) {
+    await withLatestRelease({ assets }, async (ctx) => {
+      const response = await worker.fetch(new Request("https://ceiling.win/download"), {}, ctx);
+      assert.equal(response.status, 302);
+      assert.equal(response.headers.get("Location"), installer.browser_download_url);
+
+      const trailingSlash = await worker.fetch(new Request("https://ceiling.win/download/"), {}, ctx);
+      assert.equal(trailingSlash.headers.get("Location"), installer.browser_download_url);
+
+      const portableResponse = await worker.fetch(
+        new Request("https://ceiling.win/download/portable"),
+        {},
+        ctx,
+      );
+      assert.equal(portableResponse.status, 302);
+      assert.equal(portableResponse.headers.get("Location"), portable.browser_download_url);
+    });
+  }
+});
+
+test("/download falls back to the releases page when there is no installer", async () => {
+  const releasesPage = "https://github.com/btsouth/ceiling/releases/latest";
+
+  // Only the Store bundle is attached: it must not stand in for the installer.
+  await withLatestRelease({ assets: [asset("Ceiling-1.5.53-Store-Setup.exe")] }, async (ctx) => {
+    const response = await worker.fetch(new Request("https://ceiling.win/download"), {}, ctx);
+    assert.equal(response.status, 302);
+    assert.equal(response.headers.get("Location"), releasesPage);
+  });
+
+  await withLatestRelease(null, async (ctx) => {
+    const response = await worker.fetch(new Request("https://ceiling.win/download"), {}, ctx);
+    assert.equal(response.status, 302);
+    assert.equal(response.headers.get("Location"), releasesPage);
+  });
+});
+
+// Posts to /api/events with analytics configured and reports what was forwarded.
+async function postEvent(body, headers = {}) {
+  const forwarded = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    forwarded.push({ url: String(url), body: JSON.parse(init.body) });
+    return new Response(null, { status: 200 });
+  };
+  const pending = [];
+  try {
+    const response = await worker.fetch(
+      new Request("https://ceiling.win/api/events", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: "https://ceiling.win", ...headers },
+        body,
+      }),
+      { POSTHOG_PUBLIC_KEY: "phc_test", ANALYTICS_SALT: "test-salt" },
+      { waitUntil(promise) { pending.push(promise); } },
+    );
+    await Promise.all(pending);
+    return { response, forwarded };
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+test("a valid event is forwarded once analytics is configured", async () => {
+  const { response, forwarded } = await postEvent(
+    JSON.stringify({ event: "download_clicked", pathname: "/", asset: "installer", release: "v1.5.53" }),
+  );
+
+  assert.equal(response.status, 204);
+  assert.equal(forwarded.length, 1);
+  assert.match(forwarded[0].url, /\/i\/v0\/e\/$/);
+  assert.equal(forwarded[0].body.event, "download_clicked");
+  assert.equal(forwarded[0].body.api_key, "phc_test");
+  assert.equal(forwarded[0].body.properties.asset, "installer");
+  assert.equal(forwarded[0].body.properties.$pathname, "/");
+});
+
+test("event bodies that are not JSON objects are ignored without an error", async () => {
+  for (const body of ["null", "[]", "\"$pageview\"", "42", "true", "{ not json", ""]) {
+    const { response, forwarded } = await postEvent(body);
+    assert.equal(response.status, 204, `status for body ${body}`);
+    assert.equal(forwarded.length, 0, `nothing forwarded for body ${body}`);
+  }
+});
+
+test("events are ignored without this site's Origin, for unknown names and when oversized", async () => {
+  const pageview = JSON.stringify({ event: "$pageview", pathname: "/" });
+
+  const noOrigin = await postEvent(pageview, { Origin: "" });
+  assert.equal(noOrigin.response.status, 204);
+  assert.equal(noOrigin.forwarded.length, 0);
+
+  const otherOrigin = await postEvent(pageview, { Origin: "https://example.com" });
+  assert.equal(otherOrigin.forwarded.length, 0);
+
+  const unknownEvent = await postEvent(JSON.stringify({ event: "made_up", pathname: "/" }));
+  assert.equal(unknownEvent.forwarded.length, 0);
+
+  const oversized = await postEvent(
+    JSON.stringify({ event: "$pageview", pathname: "/", padding: "x".repeat(5000) }),
+  );
+  assert.equal(oversized.response.status, 204);
+  assert.equal(oversized.forwarded.length, 0);
+
+  const accepted = await postEvent(pageview);
+  assert.equal(accepted.forwarded.length, 1);
+});
+
+test("admin login rejects a body that is not a JSON object", async () => {
+  const env = { ADMIN_TOKEN: "test-admin-token" };
+  for (const body of ["null", "[]", "\"test-admin-token\""]) {
+    const response = await worker.fetch(new Request("https://ceiling.win/admin/session", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: "https://ceiling.win" },
+      body,
+    }), env, { waitUntil() {} });
+    assert.equal(response.status, 401, `status for body ${body}`);
+  }
 });
