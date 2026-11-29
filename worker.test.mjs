@@ -353,6 +353,22 @@ test("an oversized body without Content-Length is cut off while it is read", asy
   }
 });
 
+test("a body of exactly the size limit is read, and a POST with no body is ignored", async () => {
+  const base = JSON.stringify({ event: "$pageview", pathname: "/", padding: "" });
+  const atLimit = JSON.stringify({
+    event: "$pageview",
+    pathname: "/",
+    padding: "x".repeat(4096 - base.length),
+  });
+  assert.equal(new TextEncoder().encode(atLimit).byteLength, 4096);
+  const accepted = await postEvent(atLimit);
+  assert.equal(accepted.forwarded.length, 1);
+
+  const empty = await postEvent(undefined);
+  assert.equal(empty.response.status, 204);
+  assert.equal(empty.forwarded.length, 0);
+});
+
 test("a valid event is forwarded once analytics is configured", async () => {
   const { response, forwarded } = await postEvent(
     JSON.stringify({ event: "download_clicked", pathname: "/", asset: "installer", release: "v1.5.53" }),
