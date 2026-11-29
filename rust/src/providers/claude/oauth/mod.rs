@@ -833,8 +833,14 @@ mod tests {
 
     #[test]
     fn a_pending_save_guards_on_the_token_the_source_still_holds() {
-        let held = (rotated_credentials("unsaved-access"), "old-refresh".to_string());
-        assert_eq!(save_guard_token(Some(&held), "rotated-refresh"), "old-refresh");
+        let held = (
+            rotated_credentials("unsaved-access"),
+            "old-refresh".to_string(),
+        );
+        assert_eq!(
+            save_guard_token(Some(&held), "rotated-refresh"),
+            "old-refresh"
+        );
         assert_eq!(save_guard_token(None, "rotated-refresh"), "rotated-refresh");
     }
 

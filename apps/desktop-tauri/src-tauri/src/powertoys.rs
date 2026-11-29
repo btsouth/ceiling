@@ -84,10 +84,7 @@ fn provider_snapshot(provider: ProviderUsageSnapshot) -> PowerToysProviderSnapsh
     let local_usage = cached_local_usage(&provider.provider_id);
     let status_text = status_text(&provider);
     let stale = provider.is_retained_after_failure();
-    let subtitle = stale_subtitle(
-        stale,
-        provider_subtitle(&provider, local_usage.as_ref()),
-    );
+    let subtitle = stale_subtitle(stale, provider_subtitle(&provider, local_usage.as_ref()));
 
     PowerToysProviderSnapshot {
         id: provider.provider_id,
@@ -331,7 +328,10 @@ mod tests {
         assert_eq!(entry.stale_error.as_deref(), Some("Timeout"));
         assert_eq!(entry.status_text, "42%");
         assert!(
-            entry.subtitle.as_deref().is_some_and(|s| s.starts_with("Stale")),
+            entry
+                .subtitle
+                .as_deref()
+                .is_some_and(|s| s.starts_with("Stale")),
             "{:?}",
             entry.subtitle
         );

@@ -776,8 +776,7 @@ mod tests {
         credentials_path_from, disk_still_holds_exchanged_refresh, load_credentials,
         mark_persist_pending, merge_refreshed_credentials_json, parse_credentials_json,
         pending_persist, persist_is_pending, persist_refreshed_credentials,
-        persist_refreshed_for_source,
-        retry_pending_persist, store_refreshed,
+        persist_refreshed_for_source, retry_pending_persist, store_refreshed,
     };
     use crate::core::ProviderError;
     use crate::providers::claude::oauth::ClaudeOAuthCredentials;

@@ -84,8 +84,7 @@ pub(crate) async fn run_update_check_reporting(
     // quit at that moment, install-on-quit would see no Ready update.
     let before = {
         let mut guard = state.lock().map_err(|e| e.to_string())?;
-        if guard.update_apply_in_flight || should_skip_update_check(&guard.update_state, origin)
-        {
+        if guard.update_apply_in_flight || should_skip_update_check(&guard.update_state, origin) {
             return Ok((guard.update_payload(), CheckCompletion::Skipped));
         }
         let before = SlotBeforeCheck {
