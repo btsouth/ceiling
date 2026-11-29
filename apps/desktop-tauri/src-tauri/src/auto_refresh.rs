@@ -18,7 +18,7 @@ fn scheduled_refresh_interval(refresh_interval_secs: u64) -> Option<Duration> {
 pub fn install(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut schedule: Option<(Duration, Instant)> = None;
-        let mut next_reset: Option<DateTime<Utc>> = None;
+        let mut resets = ResetTracker::default();
         loop {
             let interval = scheduled_refresh_interval(Settings::load().refresh_interval_secs);
             let now = Instant::now();
@@ -33,7 +33,8 @@ pub fn install(app: tauri::AppHandle) {
             // Waiting for the next fixed tick delayed them by minutes, so cross a
             // known boundary and refresh on this wake instead.
             let scheduled_due = scheduled_at.is_some_and(|scheduled_at| now >= scheduled_at);
-            let reset_due = next_reset.is_some_and(|reset| Utc::now() >= reset);
+            let woke_at = Utc::now();
+            let reset_due = resets.is_due(woke_at);
 
             if scheduled_due || reset_due {
                 // A crossed boundary must re-fetch even when the cache looks
@@ -60,27 +61,56 @@ pub fn install(app: tauri::AppHandle) {
                 schedule = None;
             }
 
-            // Only ever track a boundary that is still ahead of us. A provider
-            // that keeps reporting an already-passed reset therefore falls back
-            // to the fixed cadence instead of refreshing on every wake.
-            if reset_due || next_reset.is_none() {
-                next_reset = soonest_reset_after(&app, Utc::now());
+            // Re-read the boundary on every wake. Arming it only when it was
+            // unset or had just fired kept a far boundary (the weekly reset)
+            // armed after a nearer one appeared (a 5-hour session that started
+            // later), so only the first reset after launch was ever caught.
+            match cached_snapshots(&app) {
+                Some(snapshots) => resets.rearm(&snapshots, woke_at),
+                None => resets = ResetTracker::default(),
             }
             tokio::time::sleep(AUTO_REFRESH_POLL_INTERVAL).await;
         }
     });
 }
 
-/// Earliest reset strictly after `after` across every enforced window we hold.
-fn soonest_reset_after(app: &tauri::AppHandle, after: DateTime<Utc>) -> Option<DateTime<Utc>> {
+/// The reset boundary the refresh loop is waiting to cross.
+#[derive(Debug, Default)]
+struct ResetTracker {
+    next: Option<DateTime<Utc>>,
+}
+
+impl ResetTracker {
+    fn is_due(&self, now: DateTime<Utc>) -> bool {
+        self.next.is_some_and(|reset| now >= reset)
+    }
+
+    /// Arm the nearest boundary after this wake.
+    ///
+    /// Only a boundary still ahead of the wake is tracked. A provider that
+    /// keeps reporting an already-passed reset therefore falls back to the
+    /// fixed cadence instead of refreshing on every wake.
+    fn rearm(&mut self, snapshots: &[ProviderUsageSnapshot], woke_at: DateTime<Utc>) {
+        self.next = soonest_reset_after(snapshots, woke_at);
+    }
+}
+
+fn cached_snapshots(app: &tauri::AppHandle) -> Option<Vec<ProviderUsageSnapshot>> {
     let state = app.state::<Mutex<AppState>>();
-    let snapshots = match state.lock() {
-        Ok(guard) => guard.provider_cache.clone(),
+    match state.lock() {
+        Ok(guard) => Some(guard.provider_cache.clone()),
         Err(error) => {
             tracing::warn!("failed to lock app state to read reset boundaries: {error}");
-            return None;
+            None
         }
-    };
+    }
+}
+
+/// Earliest reset strictly after `after` across every enforced window we hold.
+fn soonest_reset_after(
+    snapshots: &[ProviderUsageSnapshot],
+    after: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
     snapshots
         .iter()
         .flat_map(snapshot_reset_times)
@@ -361,6 +391,7 @@ mod tests {
             account_tint: None,
             fetch_duration_ms: None,
             wayfinder_usage: None,
+            stale_error: None,
         }
     }
 
@@ -436,6 +467,51 @@ mod tests {
             None,
             "nothing is armed once every known boundary has passed"
         );
+    }
+
+    /// At launch only the weekly reset is known. A 5-hour session that starts
+    /// later brings a nearer boundary, and the loop must switch to it instead
+    /// of sleeping through it until the weekly one.
+    #[test]
+    fn a_nearer_boundary_that_appears_later_replaces_the_armed_one() {
+        let launch = parse_reset_time("2026-07-21T00:00:00Z").unwrap();
+        let weekly_only = crate::commands::ProviderUsageSnapshot {
+            primary: window_resetting_at(None),
+            secondary: Some(window_resetting_at(Some("2026-07-25T00:00:00Z"))),
+            ..sample_snapshot()
+        };
+        let mut resets = ResetTracker::default();
+        resets.rearm(std::slice::from_ref(&weekly_only), launch);
+        assert_eq!(resets.next, parse_reset_time("2026-07-25T00:00:00Z"));
+
+        let with_session = crate::commands::ProviderUsageSnapshot {
+            primary: window_resetting_at(Some("2026-07-21T06:00:00Z")),
+            ..weekly_only
+        };
+        let later = parse_reset_time("2026-07-21T01:00:00Z").unwrap();
+        assert!(!resets.is_due(later));
+        resets.rearm(std::slice::from_ref(&with_session), later);
+        assert_eq!(resets.next, parse_reset_time("2026-07-21T06:00:00Z"));
+
+        let session_reset = parse_reset_time("2026-07-21T06:00:05Z").unwrap();
+        assert!(resets.is_due(session_reset), "the session boundary fires");
+
+        // After it fires, the next boundary ahead is the weekly one, and the
+        // passed session reset is not armed again.
+        resets.rearm(std::slice::from_ref(&with_session), session_reset);
+        assert_eq!(resets.next, parse_reset_time("2026-07-25T00:00:00Z"));
+        assert!(!resets.is_due(session_reset));
+    }
+
+    #[test]
+    fn a_tracker_with_no_boundary_is_never_due() {
+        let mut resets = ResetTracker::default();
+        let now = parse_reset_time("2026-07-21T00:00:00Z").unwrap();
+        assert!(!resets.is_due(now));
+
+        resets.rearm(&[sample_snapshot()], now);
+        assert_eq!(resets.next, None);
+        assert!(!resets.is_due(now));
     }
 
     #[test]
