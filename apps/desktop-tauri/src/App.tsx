@@ -2,8 +2,6 @@ import { Suspense, lazy, useCallback, useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import {
-  checkForUpdates,
-  downloadUpdate,
   getBootstrapState,
   getSettingsSnapshot,
   setSurfaceMode,
@@ -56,7 +54,6 @@ export default function App() {
 }
 
 function AppInner() {
-  const auxiliaryWindow = isFloatBarWindow() || isFlyoutWindow();
   const surface = useSurfaceSnapshot();
   const [state, setState] = useState<BootstrapState | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -87,19 +84,8 @@ function AppInner() {
         }
       });
 
-    // Fire-and-forget update checks after the first paint so startup/tray open
-    // is not competing with network work.
-    const updateTimer = auxiliaryWindow
-      ? null
-      : window.setTimeout(() => {
-          Promise.all([checkForUpdates(), getSettingsSnapshot()])
-            .then(([update, settings]) => {
-              if (settings.autoDownloadUpdates && update.canDownload) {
-                void downloadUpdate().catch(() => {});
-              }
-            })
-            .catch(() => {});
-        }, 2_000);
+    // Update checks (and "auto-download updates") are scheduled by the backend
+    // in `update_schedule.rs`, so they retry and repeat without a window.
 
     const unlistenSettingsChangePromise = isSettingsWindow()
       ? listen<string>("settings-change-tab", () => {
@@ -146,10 +132,9 @@ function AppInner() {
       void unlistenSettingsChangedPromise
         .then((unlisten) => unlisten?.())
         .catch(() => {});
-      if (updateTimer !== null) window.clearTimeout(updateTimer);
       window.removeEventListener("codexbar:settings-updated", onSettingsUpdated);
     };
-  }, [auxiliaryWindow, reloadBootstrapState]);
+  }, [reloadBootstrapState]);
 
   if (error) {
     const content = (

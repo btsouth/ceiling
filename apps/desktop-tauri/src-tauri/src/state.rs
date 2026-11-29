@@ -146,6 +146,9 @@ pub struct AppState {
     pub update_info: Option<codexbar::updater::UpdateInfo>,
     /// Unix-ms timestamp of the last completed update check.
     pub last_update_check_ms: Option<i64>,
+    /// Release the user dismissed this session. A background check does not
+    /// announce it again; a check the user starts still does.
+    pub dismissed_update_version: Option<String>,
     /// Path to a downloaded installer ready to apply.
     pub installer_path: Option<PathBuf>,
     /// True while `apply_ready_installer` is hashing or launching the staged installer.
@@ -223,6 +226,7 @@ impl AppState {
             update_state: UpdateState::Idle,
             update_info: None,
             last_update_check_ms: None,
+            dismissed_update_version: None,
             installer_path: None,
             update_apply_in_flight: false,
             proof_config: None,

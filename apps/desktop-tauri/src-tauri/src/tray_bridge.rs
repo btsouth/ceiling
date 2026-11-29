@@ -322,7 +322,12 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
             let handle = app.clone();
             tauri::async_runtime::spawn(async move {
                 let state = handle.state::<Mutex<AppState>>();
-                let _ = crate::commands::check_for_updates(handle.clone(), state).await;
+                let _ = crate::commands::run_update_check(
+                    &handle,
+                    &state,
+                    crate::commands::CheckOrigin::User,
+                )
+                .await;
             });
         }
         Some(MenuAction::ToggleProvider(provider_id)) => {
@@ -358,7 +363,7 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
             crate::floatbar::toggle(app);
         }
         Some(MenuAction::Quit) => {
-            app.exit(0);
+            crate::commands::quit_application(app);
         }
         None => {}
     }

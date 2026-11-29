@@ -37,27 +37,71 @@ pub async fn check_for_updates(
     app: tauri::AppHandle,
     state: tauri::State<'_, Mutex<AppState>>,
 ) -> Result<UpdateStatePayload, String> {
+    run_update_check(&app, &state, CheckOrigin::User).await
+}
+
+/// Who asked for an update check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CheckOrigin {
+    /// The About button or the tray menu item.
+    User,
+    /// The background schedule in `update_schedule`.
+    Scheduled,
+}
+
+/// How a check ended, for the caller that schedules the next one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CheckCompletion {
+    /// GitHub answered: up to date, or a release is available.
+    Succeeded,
+    /// The check could not be completed (offline, timeout, HTTP or parse error).
+    Failed,
+    /// Another check, a download or an install owned the slot.
+    Skipped,
+}
+
+/// One update check, shared by the command, the tray menu and the background
+/// schedule in `update_schedule`.
+pub(crate) async fn run_update_check(
+    app: &tauri::AppHandle,
+    state: &Mutex<AppState>,
+    origin: CheckOrigin,
+) -> Result<UpdateStatePayload, String> {
+    run_update_check_reporting(app, state, origin)
+        .await
+        .map(|(payload, _)| payload)
+}
+
+pub(crate) async fn run_update_check_reporting(
+    app: &tauri::AppHandle,
+    state: &Mutex<AppState>,
+    origin: CheckOrigin,
+) -> Result<(UpdateStatePayload, CheckCompletion), String> {
     // Skip only in-flight work. Ready still re-checks so About/tray are not a
     // silent no-op; a "still latest" result restores Ready and the installer.
-    {
+    let before = {
         let mut guard = state.lock().map_err(|e| e.to_string())?;
         if guard.update_apply_in_flight || should_skip_update_check(&guard.update_state) {
-            return Ok(guard.update_payload());
+            return Ok((guard.update_payload(), CheckCompletion::Skipped));
         }
-        let staged = matches!(guard.update_state, UpdateState::Ready)
-            .then(|| (guard.update_info.clone(), guard.installer_path.clone()));
+        let before = SlotBeforeCheck {
+            state: guard.update_state.clone(),
+            info: guard.update_info.clone(),
+        };
+        let staged = matches!(guard.update_state, UpdateState::Ready);
         guard.update_state = UpdateState::Checking;
-        if staged.is_none() {
+        if !staged {
             guard.update_info = None;
             guard.installer_path = None;
         }
-    }
+        before
+    };
 
     let checking_payload = {
         let guard = state.lock().map_err(|e| e.to_string())?;
         guard.update_payload()
     };
-    events::emit_update_state_changed(&app, &checking_payload);
+    events::emit_update_state_changed(app, &checking_payload);
 
     let settings = codexbar::settings::Settings::load();
 
@@ -67,19 +111,104 @@ pub async fn check_for_updates(
     )
     .await;
 
-    let payload = {
+    let (payload, completion) = {
         let mut guard = state.lock().map_err(|e| e.to_string())?;
-        // SBS-962: a download that claimed the slot while we were on the
-        // network must keep its own UpdateInfo. Applying here would pair a
-        // different release's digest with the file still being written.
-        if commit_check_result(&mut guard, result) {
-            guard.last_update_check_ms = Some(chrono::Utc::now().timestamp_millis());
-        }
-        guard.update_payload()
+        let completion = finish_check(&mut guard, result, origin, before);
+        (guard.update_payload(), completion)
     };
-    events::emit_update_state_changed(&app, &payload);
+    events::emit_update_state_changed(app, &payload);
 
-    Ok(payload)
+    Ok((payload, completion))
+}
+
+/// What the update slot held before a check claimed it.
+struct SlotBeforeCheck {
+    state: UpdateState,
+    info: Option<UpdateInfo>,
+}
+
+/// Record a finished check in the update slot.
+///
+/// A check the user started always shows its result, including a failure. A
+/// background check that fails stays quiet: it puts back what was there, so
+/// being offline at the wrong moment does not replace "update available" (or
+/// nothing at all) with an error banner nobody asked for. The schedule retries
+/// it with backoff.
+fn finish_check(
+    guard: &mut AppState,
+    result: CheckResult,
+    origin: CheckOrigin,
+    before: SlotBeforeCheck,
+) -> CheckCompletion {
+    let failed = !matches!(result, Ok(Ok(_)));
+    // SBS-962: a download that claimed the slot while we were on the network
+    // must keep its own UpdateInfo. Applying here would pair a different
+    // release's digest with the file still being written.
+    if !matches!(guard.update_state, UpdateState::Checking) {
+        return if failed {
+            CheckCompletion::Failed
+        } else {
+            CheckCompletion::Skipped
+        };
+    }
+    if failed && origin == CheckOrigin::Scheduled {
+        guard.update_state = before.state;
+        guard.update_info = before.info;
+        return CheckCompletion::Failed;
+    }
+    let result = match origin {
+        CheckOrigin::User => result,
+        CheckOrigin::Scheduled => {
+            without_dismissed_release(result, guard.dismissed_update_version.as_deref())
+        }
+    };
+    if commit_check_result(guard, result) {
+        guard.last_update_check_ms = Some(chrono::Utc::now().timestamp_millis());
+    }
+    if failed {
+        CheckCompletion::Failed
+    } else {
+        CheckCompletion::Succeeded
+    }
+}
+
+/// Start downloading the update a check just found, as the user would by
+/// clicking Download. Used by the background schedule when "auto-download
+/// updates" is on; a slot that is not Available is left alone.
+pub(crate) fn start_download_if_available(app: &tauri::AppHandle, state: &Mutex<AppState>) {
+    {
+        let Ok(guard) = state.lock() else {
+            return;
+        };
+        let downloadable = matches!(guard.update_state, UpdateState::Available(_))
+            && guard
+                .update_info
+                .as_ref()
+                .is_some_and(|info| info.supports_auto_download());
+        if !downloadable || guard.update_apply_in_flight {
+            return;
+        }
+    }
+    match begin_download(state) {
+        Ok(DownloadStart::Ready { info, payload }) => {
+            events::emit_update_state_changed(app, &payload);
+            spawn_download_task(app.clone(), info);
+        }
+        Ok(DownloadStart::AlreadyDownloading(_)) => {}
+        Err(error) => tracing::debug!(%error, "automatic update download not started"),
+    }
+}
+
+type CheckResult =
+    Result<Result<Option<UpdateInfo>, UpdateCheckError>, tokio::time::error::Elapsed>;
+
+/// A background check must not bring back the release the user dismissed.
+/// A newer release, or a check the user starts, still shows.
+fn without_dismissed_release(result: CheckResult, dismissed_version: Option<&str>) -> CheckResult {
+    match result {
+        Ok(Ok(Some(info))) if dismissed_version == Some(info.version.as_str()) => Ok(Ok(None)),
+        other => other,
+    }
 }
 
 fn should_skip_update_check(state: &UpdateState) -> bool {
@@ -385,6 +514,42 @@ pub(crate) fn apply_ready_update(
 }
 
 fn apply_ready_installer(state: &Mutex<AppState>) -> Result<(), String> {
+    apply_ready_installer_with(state, codexbar::updater::apply_update)
+}
+
+/// Install on quit: when an update is staged, start its installer so it runs
+/// once Ceiling has exited, and leave Ceiling closed afterwards.
+///
+/// Returns `Ok(false)` when nothing is staged, so quitting without a pending
+/// update is not recorded as a failed install. Unlike "Install and restart"
+/// this does not exit the process: the caller is already quitting and goes on
+/// to the normal shutdown.
+pub(crate) fn install_ready_update_on_quit(state: &Mutex<AppState>) -> Result<bool, String> {
+    install_ready_update_on_quit_with(state, |path| {
+        codexbar::updater::launch_update_installer(
+            path,
+            codexbar::updater::AfterInstall::StayClosed,
+        )
+    })
+}
+
+fn install_ready_update_on_quit_with(
+    state: &Mutex<AppState>,
+    launch: impl FnOnce(&PathBuf) -> Result<(), String>,
+) -> Result<bool, String> {
+    {
+        let guard = state.lock().map_err(|e| e.to_string())?;
+        if !matches!(guard.update_state, UpdateState::Ready) || guard.installer_path.is_none() {
+            return Ok(false);
+        }
+    }
+    apply_ready_installer_with(state, launch).map(|()| true)
+}
+
+fn apply_ready_installer_with(
+    state: &Mutex<AppState>,
+    launch: impl FnOnce(&PathBuf) -> Result<(), String>,
+) -> Result<(), String> {
     {
         let mut guard = state.lock().map_err(|e| e.to_string())?;
         if guard.update_apply_in_flight {
@@ -400,7 +565,7 @@ fn apply_ready_installer(state: &Mutex<AppState>) -> Result<(), String> {
             staged_apply_target(&guard)?
         };
         codexbar::updater::verify_installer_hash(&path, &expected_sha256)?;
-        codexbar::updater::apply_update(&path)
+        launch(&path)
     })();
 
     if let Err(error) = &result {
@@ -440,7 +605,9 @@ pub fn dismiss_update(
     let payload = {
         let mut guard = state.lock().map_err(|e| e.to_string())?;
         guard.update_state = UpdateState::Idle;
-        guard.update_info = None;
+        if let Some(info) = guard.update_info.take() {
+            guard.dismissed_update_version = Some(info.version);
+        }
         if !guard.update_apply_in_flight {
             discard_staged_installer(guard.installer_path.take());
         } else {
@@ -856,6 +1023,239 @@ mod tests {
             UpdateState::Error(message) => assert_eq!(message, &error),
             other => panic!("expected Error, got {other:?}"),
         }
+    }
+
+    fn slot_before(state: UpdateState, info: Option<UpdateInfo>) -> SlotBeforeCheck {
+        SlotBeforeCheck { state, info }
+    }
+
+    /// Offline at the six-hour mark must not swap "update available" for an
+    /// error banner the user never asked for.
+    #[test]
+    fn a_failed_background_check_puts_back_what_was_there() {
+        let mut state = AppState::new();
+        state.update_state = UpdateState::Checking;
+        state.update_info = None;
+
+        let completion = finish_check(
+            &mut state,
+            Ok(Err(UpdateCheckError::Network)),
+            CheckOrigin::Scheduled,
+            slot_before(
+                UpdateState::Available("v1.5.36".to_string()),
+                Some(sample_info("v1.5.36")),
+            ),
+        );
+
+        assert_eq!(completion, CheckCompletion::Failed);
+        assert_eq!(
+            state.update_state,
+            UpdateState::Available("v1.5.36".to_string())
+        );
+        assert_eq!(
+            state.update_info.as_ref().map(|info| info.version.as_str()),
+            Some("v1.5.36")
+        );
+    }
+
+    #[test]
+    fn a_failed_background_check_from_idle_stays_idle() {
+        let mut state = AppState::new();
+        state.update_state = UpdateState::Checking;
+
+        let completion = finish_check(
+            &mut state,
+            Ok(Err(UpdateCheckError::Http { status: 403 })),
+            CheckOrigin::Scheduled,
+            slot_before(UpdateState::Idle, None),
+        );
+
+        assert_eq!(completion, CheckCompletion::Failed);
+        assert_eq!(state.update_state, UpdateState::Idle);
+    }
+
+    /// The About button and the tray item must still say why a check failed.
+    #[test]
+    fn a_failed_check_the_user_started_shows_the_error() {
+        let mut state = AppState::new();
+        state.update_state = UpdateState::Checking;
+
+        let completion = finish_check(
+            &mut state,
+            Ok(Err(UpdateCheckError::Network)),
+            CheckOrigin::User,
+            slot_before(UpdateState::Idle, None),
+        );
+
+        assert_eq!(completion, CheckCompletion::Failed);
+        assert_eq!(
+            state.update_state,
+            UpdateState::Error(UpdateCheckError::Network.user_message())
+        );
+    }
+
+    #[test]
+    fn a_background_check_that_finds_a_release_announces_it() {
+        let mut state = AppState::new();
+        state.update_state = UpdateState::Checking;
+
+        let completion = finish_check(
+            &mut state,
+            Ok(Ok(Some(sample_info("v1.5.36")))),
+            CheckOrigin::Scheduled,
+            slot_before(UpdateState::Idle, None),
+        );
+
+        assert_eq!(completion, CheckCompletion::Succeeded);
+        assert_eq!(
+            state.update_state,
+            UpdateState::Available("v1.5.36".to_string())
+        );
+    }
+
+    #[test]
+    fn a_background_check_keeps_a_dismissed_release_dismissed() {
+        let mut state = AppState::new();
+        state.update_state = UpdateState::Checking;
+        state.dismissed_update_version = Some("v1.5.36".to_string());
+
+        let completion = finish_check(
+            &mut state,
+            Ok(Ok(Some(sample_info("v1.5.36")))),
+            CheckOrigin::Scheduled,
+            slot_before(UpdateState::Idle, None),
+        );
+        assert_eq!(completion, CheckCompletion::Succeeded);
+        assert_eq!(state.update_state, UpdateState::Idle);
+
+        // The same release still shows when the user asks.
+        state.update_state = UpdateState::Checking;
+        finish_check(
+            &mut state,
+            Ok(Ok(Some(sample_info("v1.5.36")))),
+            CheckOrigin::User,
+            slot_before(UpdateState::Idle, None),
+        );
+        assert_eq!(
+            state.update_state,
+            UpdateState::Available("v1.5.36".to_string())
+        );
+    }
+
+    /// SBS-962 still holds: a check that lost the slot changes nothing.
+    #[test]
+    fn a_finished_check_does_not_touch_a_slot_it_no_longer_owns() {
+        let mut state = AppState::new();
+        state.update_state = UpdateState::Downloading(0.3);
+        state.update_info = Some(sample_info("v1.5.35"));
+
+        let completion = finish_check(
+            &mut state,
+            Ok(Err(UpdateCheckError::Network)),
+            CheckOrigin::Scheduled,
+            slot_before(UpdateState::Idle, None),
+        );
+
+        assert_eq!(completion, CheckCompletion::Failed);
+        assert_eq!(state.update_state, UpdateState::Downloading(0.3));
+        assert_eq!(
+            state.update_info.as_ref().map(|info| info.version.as_str()),
+            Some("v1.5.35")
+        );
+    }
+
+    #[test]
+    fn a_scheduled_check_does_not_bring_back_a_dismissed_release() {
+        let found = || Ok(Ok(Some(sample_info("v1.5.36"))));
+
+        let same = without_dismissed_release(found(), Some("v1.5.36"));
+        assert!(matches!(same, Ok(Ok(None))), "{same:?}");
+
+        let newer = without_dismissed_release(found(), Some("v1.5.35"));
+        assert!(
+            matches!(&newer, Ok(Ok(Some(info))) if info.version == "v1.5.36"),
+            "a release newer than the dismissed one still shows: {newer:?}"
+        );
+
+        let never_dismissed = without_dismissed_release(found(), None);
+        assert!(matches!(never_dismissed, Ok(Ok(Some(_)))));
+
+        let failed = without_dismissed_release(Ok(Err(UpdateCheckError::Network)), Some("v1"));
+        assert!(matches!(failed, Ok(Err(UpdateCheckError::Network))));
+    }
+
+    fn staged_ready_state(path: &std::path::Path, sha256: &str) -> Mutex<AppState> {
+        let state = Mutex::new(AppState::new());
+        {
+            let mut guard = state.lock().expect("lock");
+            guard.update_state = UpdateState::Ready;
+            guard.installer_path = Some(path.to_path_buf());
+            guard.update_info = Some(sample_info_with_hash("v1.5.36", sha256));
+        }
+        state
+    }
+
+    /// The tray menu's Quit used to skip install-on-quit entirely. Both quit
+    /// routes now run this, which hands the verified installer to the launcher.
+    #[test]
+    fn quit_install_launches_the_staged_installer() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("Ceiling-1.5.36-Setup.exe");
+        std::fs::write(&path, b"installer bytes").expect("write installer");
+        // sha256("installer bytes")
+        let state = staged_ready_state(
+            &path,
+            "e34210a6de4f653edf588301431c3d69a633638cbf587345cc50a7fed9f38f4c",
+        );
+
+        let mut launched = None;
+        let installed = install_ready_update_on_quit_with(&state, |installer| {
+            launched = Some(installer.clone());
+            Ok(())
+        });
+
+        assert_eq!(installed, Ok(true));
+        assert_eq!(launched.as_deref(), Some(path.as_path()));
+        let guard = state.lock().expect("lock");
+        assert_eq!(guard.update_state, UpdateState::Ready);
+        assert!(!guard.update_apply_in_flight);
+    }
+
+    /// Quitting with nothing staged must not touch the launcher or turn the
+    /// update state into a "no downloaded update" error.
+    #[test]
+    fn quit_install_is_a_no_op_without_a_staged_update() {
+        for update_state in [
+            UpdateState::Idle,
+            UpdateState::Available("v1.5.36".to_string()),
+            UpdateState::Downloading(0.5),
+        ] {
+            let state = Mutex::new(AppState::new());
+            state.lock().expect("lock").update_state = update_state.clone();
+
+            let installed = install_ready_update_on_quit_with(&state, |_| {
+                panic!("nothing is staged, so nothing may be launched")
+            });
+
+            assert_eq!(installed, Ok(false));
+            assert_eq!(state.lock().expect("lock").update_state, update_state);
+        }
+    }
+
+    /// A staged file that no longer matches its digest is never launched.
+    #[test]
+    fn quit_install_refuses_an_installer_that_fails_its_hash() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("Ceiling-1.5.36-Setup.exe");
+        std::fs::write(&path, b"installer bytes").expect("write installer");
+        let state = staged_ready_state(&path, &"0".repeat(64));
+
+        let error = install_ready_update_on_quit_with(&state, |_| {
+            panic!("a hash mismatch must not reach the launcher")
+        })
+        .unwrap_err();
+
+        assert!(error.contains("SHA256 mismatch"), "{error}");
     }
 
     #[cfg(target_os = "windows")]
