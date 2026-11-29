@@ -86,6 +86,95 @@ pub(super) fn store_refreshed(source: &CredentialSource, credentials: &ClaudeOAu
     }
 }
 
+/// A rotated token whose write-back failed, with the refresh token it was
+/// exchanged for (the one the source still holds).
+#[derive(Clone)]
+struct PendingPersist {
+    refreshed: ClaudeOAuthCredentials,
+    exchanged_refresh_token: String,
+}
+
+/// Rotated tokens that are held only in memory because saving them failed.
+///
+/// Claude retires the old refresh token on every exchange, so until one of
+/// these is written back the only valid refresh token lives in this process.
+/// Each later poll retries the write through [`retry_pending_persist`].
+static PENDING_PERSISTS: OnceLock<Mutex<HashMap<CredentialSource, PendingPersist>>> =
+    OnceLock::new();
+
+fn pending_persists() -> &'static Mutex<HashMap<CredentialSource, PendingPersist>> {
+    PENDING_PERSISTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Remember that `refreshed` still has to be saved back to `source`.
+pub(super) fn mark_persist_pending(
+    source: &CredentialSource,
+    refreshed: &ClaudeOAuthCredentials,
+    exchanged_refresh_token: &str,
+) {
+    if let Ok(mut guard) = pending_persists().lock() {
+        guard.insert(
+            source.clone(),
+            PendingPersist {
+                refreshed: refreshed.clone(),
+                exchanged_refresh_token: exchanged_refresh_token.to_string(),
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+fn persist_is_pending(source: &CredentialSource) -> bool {
+    pending_persists()
+        .lock()
+        .is_ok_and(|guard| guard.contains_key(source))
+}
+
+/// Try again to save a rotated token whose earlier write failed.
+///
+/// The write keeps the usual guard: it only goes through while the source
+/// still holds the refresh token that was exchanged. If something else has
+/// rotated the seat since (a new `claude /login`), the pending token is
+/// dropped and the live credentials replace it in the in-memory cache.
+pub(super) fn retry_pending_persist(source: &CredentialSource) {
+    let pending = match pending_persists().lock() {
+        Ok(guard) => guard.get(source).cloned(),
+        Err(_) => None,
+    };
+    let Some(pending) = pending else {
+        return;
+    };
+
+    match persist_refreshed_for_source(&pending.refreshed, source, &pending.exchanged_refresh_token)
+    {
+        Ok(None) => {
+            tracing::info!("Saved a refreshed Claude OAuth token that could not be saved earlier");
+            clear_pending_persist(source, &pending);
+        }
+        Ok(Some(live)) => {
+            tracing::warn!(
+                "A refreshed Claude OAuth token was never saved and the seat has since been signed in again; using the saved credentials"
+            );
+            store_refreshed(source, &live);
+            clear_pending_persist(source, &pending);
+        }
+        Err(error) => {
+            tracing::warn!("Refreshed Claude OAuth token is still not saved: {error}");
+        }
+    }
+}
+
+/// Drop the pending entry, unless a newer rotation replaced it meanwhile.
+fn clear_pending_persist(source: &CredentialSource, settled: &PendingPersist) {
+    if let Ok(mut guard) = pending_persists().lock()
+        && guard
+            .get(source)
+            .is_some_and(|current| current.refreshed.access_token == settled.refreshed.access_token)
+    {
+        guard.remove(source);
+    }
+}
+
 /// Load OAuth credentials from environment, file, or Claude Code's OS credential store.
 ///
 /// `config_dir` selects a specific Ceiling-managed account; `None` follows
@@ -667,8 +756,9 @@ mod tests {
         CredentialSource, ENV_TOKEN_KEY, KEYRING_SERVICE, apply_refresh_to_credentials_json,
         cached_refreshed_if_fresher, can_persist_refreshed_for_source, credentials_path,
         credentials_path_from, disk_still_holds_exchanged_refresh, load_credentials,
-        merge_refreshed_credentials_json, parse_credentials_json, persist_refreshed_credentials,
-        persist_refreshed_for_source, store_refreshed,
+        mark_persist_pending, merge_refreshed_credentials_json, parse_credentials_json,
+        persist_is_pending, persist_refreshed_credentials, persist_refreshed_for_source,
+        retry_pending_persist, store_refreshed,
     };
     use crate::core::ProviderError;
     use crate::providers::claude::oauth::ClaudeOAuthCredentials;
@@ -800,6 +890,84 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(root["claudeAiOauth"]["accessToken"], "new-access");
         assert_eq!(root["claudeAiOauth"]["refreshToken"], "rotated-refresh");
+    }
+
+    /// A rotated token whose first write failed used to stay in memory for
+    /// good: later polls saw an unexpired cached token and never wrote again,
+    /// so quitting lost the only valid refresh token.
+    #[test]
+    fn a_failed_save_is_retried_until_it_lands() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(".credentials.json");
+        // The file is unparseable at write time, so the first save fails.
+        std::fs::write(&path, b"{ not json").unwrap();
+        let source = CredentialSource::File(path.clone());
+        let refreshed = refreshed_credentials("pending-access");
+
+        persist_refreshed_for_source(&refreshed, &source, "old-refresh")
+            .expect_err("the first save fails");
+        mark_persist_pending(&source, &refreshed, "old-refresh");
+
+        // Still broken: the retry fails and the token stays pending.
+        retry_pending_persist(&source);
+        assert!(persist_is_pending(&source));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+
+        // The file is readable again and still holds the exchanged token.
+        seed_credentials_file(dir.path());
+        retry_pending_persist(&source);
+
+        assert!(!persist_is_pending(&source));
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(root["claudeAiOauth"]["accessToken"], "pending-access");
+        assert_eq!(root["claudeAiOauth"]["refreshToken"], "rotated-refresh");
+        assert_eq!(root["mcpOAuth"]["some-server"]["accessToken"], "keepme");
+    }
+
+    /// If the seat was signed in again while our token waited, the saved
+    /// credentials win: the pending token is dropped, not written over them.
+    #[test]
+    fn a_pending_save_yields_to_a_seat_that_was_rotated_since() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(".credentials.json");
+        std::fs::write(
+            &path,
+            br#"{
+              "claudeAiOauth": {
+                "accessToken": "relogin-access",
+                "refreshToken": "relogin-refresh",
+                "expiresAt": 1000
+              }
+            }"#,
+        )
+        .unwrap();
+        let source = CredentialSource::File(path.clone());
+        let refreshed = refreshed_credentials("stale-pending-access");
+        store_refreshed(&source, &refreshed);
+        mark_persist_pending(&source, &refreshed, "old-refresh");
+
+        retry_pending_persist(&source);
+
+        assert!(!persist_is_pending(&source));
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(root["claudeAiOauth"]["accessToken"], "relogin-access");
+        assert_eq!(root["claudeAiOauth"]["refreshToken"], "relogin-refresh");
+        // The retired token no longer shadows what is on disk.
+        let on_disk = parse_credentials_json(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(cached_refreshed_if_fresher(&source, &on_disk).is_none());
+    }
+
+    #[test]
+    fn retrying_with_nothing_pending_does_not_touch_the_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = seed_credentials_file(dir.path());
+        let before = std::fs::read_to_string(&path).unwrap();
+
+        retry_pending_persist(&CredentialSource::File(path.clone()));
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
     }
 
     #[test]

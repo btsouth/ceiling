@@ -275,6 +275,11 @@ impl ClaudeOAuthFetcher {
         mut credentials: ClaudeOAuthCredentials,
         mut source: credentials_store::CredentialSource,
     ) -> ClaudeOAuthCredentials {
+        // A rotated token whose save failed on an earlier poll exists only in
+        // memory. Try the save again before anything else, so it is not lost
+        // when Ceiling exits.
+        credentials_store::retry_pending_persist(&source);
+
         // Prefer an in-memory refreshed token if it is fresher than what we just
         // read from disk (covers a prior persist that failed to write). Scoped
         // to this credential's own source so a refresh cached for one source
@@ -324,35 +329,55 @@ impl ClaudeOAuthFetcher {
                 // Persist before caching. If another process rotated the token
                 // we exchanged, ours is already retired, and caching it would
                 // authenticate this poll with a token the server rejects.
-                match credentials_store::persist_refreshed_for_source(
+                let persisted = credentials_store::persist_refreshed_for_source(
                     &refreshed,
                     &source,
                     &refresh_token,
-                ) {
-                    Ok(Some(live)) => {
-                        tracing::debug!(
-                            "Another process refreshed this Claude seat first; using its tokens"
-                        );
-                        credentials_store::store_refreshed(&source, &live);
-                        live
-                    }
-                    Ok(None) => {
-                        credentials_store::store_refreshed(&source, &refreshed);
-                        tracing::debug!("Refreshed expired Claude OAuth token");
-                        refreshed
-                    }
-                    Err(err) => {
-                        tracing::debug!(
-                            "Claude OAuth token refreshed but could not persist: {err}"
-                        );
-                        credentials_store::store_refreshed(&source, &refreshed);
-                        refreshed
-                    }
-                }
+                );
+                Self::settle_refreshed(&source, refreshed, &refresh_token, persisted)
             }
             Err(err) => {
                 tracing::debug!("Claude OAuth token refresh failed: {err}");
                 credentials
+            }
+        }
+    }
+
+    /// Record the outcome of saving a just-rotated token and return the
+    /// credentials this poll should use.
+    fn settle_refreshed(
+        source: &credentials_store::CredentialSource,
+        refreshed: ClaudeOAuthCredentials,
+        exchanged_refresh_token: &str,
+        persisted: Result<Option<ClaudeOAuthCredentials>, ProviderError>,
+    ) -> ClaudeOAuthCredentials {
+        match persisted {
+            Ok(Some(live)) => {
+                tracing::debug!(
+                    "Another process refreshed this Claude seat first; using its tokens"
+                );
+                credentials_store::store_refreshed(source, &live);
+                live
+            }
+            Ok(None) => {
+                credentials_store::store_refreshed(source, &refreshed);
+                tracing::debug!("Refreshed expired Claude OAuth token");
+                refreshed
+            }
+            Err(err) => {
+                // The old refresh token is retired now, so this one must reach
+                // disk eventually. Keep it for this session and retry the save
+                // on every later poll.
+                tracing::warn!(
+                    "Claude OAuth token refreshed but could not be saved; will retry: {err}"
+                );
+                credentials_store::store_refreshed(source, &refreshed);
+                credentials_store::mark_persist_pending(
+                    source,
+                    &refreshed,
+                    exchanged_refresh_token,
+                );
+                refreshed
             }
         }
     }
@@ -605,6 +630,136 @@ mod tests {
             rate_limit_tier: Some("default_claude_ai".to_string()),
             subscription_type: None,
         }
+    }
+
+    fn rotated_credentials(access_token: &str) -> ClaudeOAuthCredentials {
+        ClaudeOAuthCredentials {
+            access_token: access_token.to_string(),
+            refresh_token: Some("rotated-refresh".to_string()),
+            expires_at: Some(Utc::now() + ChronoDuration::hours(8)),
+            ..test_credentials()
+        }
+    }
+
+    fn write_credentials_file(dir: &std::path::Path) -> std::path::PathBuf {
+        let path = dir.join(".credentials.json");
+        std::fs::write(
+            &path,
+            br#"{"claudeAiOauth":{"accessToken":"old-access","refreshToken":"old-refresh"}}"#,
+        )
+        .expect("write credentials");
+        path
+    }
+
+    fn access_token_on_disk(path: &std::path::Path) -> String {
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).expect("read")).expect("json");
+        root["claudeAiOauth"]["accessToken"]
+            .as_str()
+            .expect("access token")
+            .to_string()
+    }
+
+    /// The exchange succeeded but the write-back failed. The token must be
+    /// kept for this session and queued to be saved, not just cached.
+    #[test]
+    fn a_rotated_token_that_cannot_be_saved_is_queued_for_retry() {
+        use super::credentials_store::{self, CredentialSource};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_credentials_file(dir.path());
+        let source = CredentialSource::File(path.clone());
+        let refreshed = rotated_credentials("unsaved-access");
+
+        let used = ClaudeOAuthFetcher::settle_refreshed(
+            &source,
+            refreshed.clone(),
+            "old-refresh",
+            Err(crate::core::ProviderError::OAuth(
+                "lock timeout".to_string(),
+            )),
+        );
+
+        assert_eq!(used.access_token, "unsaved-access");
+        assert_eq!(access_token_on_disk(&path), "old-access");
+        // The next attempt to save it goes through and reaches the file.
+        credentials_store::retry_pending_persist(&source);
+        assert_eq!(access_token_on_disk(&path), "unsaved-access");
+    }
+
+    /// A save that worked leaves nothing queued: a later retry must not write.
+    #[test]
+    fn a_rotated_token_that_was_saved_is_not_queued() {
+        use super::credentials_store::{self, CredentialSource};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_credentials_file(dir.path());
+        let source = CredentialSource::File(path.clone());
+
+        let used = ClaudeOAuthFetcher::settle_refreshed(
+            &source,
+            rotated_credentials("saved-access"),
+            "old-refresh",
+            Ok(None),
+        );
+
+        assert_eq!(used.access_token, "saved-access");
+        credentials_store::retry_pending_persist(&source);
+        assert_eq!(
+            access_token_on_disk(&path),
+            "old-access",
+            "nothing was pending, so the file is left alone"
+        );
+    }
+
+    /// Another process rotated the token first: its tokens are the ones to
+    /// use and to cache, not the pair this process got from the exchange.
+    #[test]
+    fn tokens_another_process_saved_first_replace_ours() {
+        use super::credentials_store::{self, CredentialSource};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = CredentialSource::File(write_credentials_file(dir.path()));
+        let live = rotated_credentials("their-access");
+
+        let used = ClaudeOAuthFetcher::settle_refreshed(
+            &source,
+            rotated_credentials("our-access"),
+            "old-refresh",
+            Ok(Some(live)),
+        );
+
+        assert_eq!(used.access_token, "their-access");
+        let cached = credentials_store::cached_refreshed_if_fresher(&source, &test_credentials())
+            .expect("the live tokens are cached for the next poll");
+        assert_eq!(cached.access_token, "their-access");
+    }
+
+    /// Later polls see an unexpired cached token and return early. The queued
+    /// save has to be retried on that path too, or it never happens.
+    #[tokio::test]
+    async fn a_later_poll_saves_the_token_that_could_not_be_saved_before() {
+        use super::credentials_store::{self, CredentialSource};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_credentials_file(dir.path());
+        let source = CredentialSource::File(path.clone());
+        let refreshed = rotated_credentials("unsaved-access");
+        credentials_store::store_refreshed(&source, &refreshed);
+        credentials_store::mark_persist_pending(&source, &refreshed, "old-refresh");
+
+        // What this poll read from disk: the stale, retired credentials.
+        let on_disk = ClaudeOAuthCredentials {
+            access_token: "old-access".to_string(),
+            refresh_token: Some("old-refresh".to_string()),
+            ..test_credentials()
+        };
+        let used = ClaudeOAuthFetcher::with_config_dir(dir.path().to_path_buf())
+            .ensure_fresh_credentials(on_disk, source)
+            .await;
+
+        assert_eq!(used.access_token, "unsaved-access");
+        assert_eq!(access_token_on_disk(&path), "unsaved-access");
     }
 
     #[test]
