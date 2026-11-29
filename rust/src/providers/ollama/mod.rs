@@ -298,8 +298,10 @@ impl OllamaProvider {
         for label in labels {
             if let Some(pos) = html.find(label) {
                 let tail = &html[pos..];
-                let end = usage_block_end(tail, label).unwrap_or_else(|| tail.len().min(4000));
-                let window = &tail[..end.min(tail.len())];
+                let end = usage_block_end(tail, label).unwrap_or(USAGE_BLOCK_MAX_BYTES);
+                // The cap is a byte count, so it can land inside a multi-byte
+                // character; slicing there would panic.
+                let window = &tail[..floor_char_boundary(tail, end)];
 
                 // Try "XX% used" pattern
                 let used_re = Regex::new(r"(\d+(?:\.\d+)?)\s*%\s*used").ok()?;
@@ -418,7 +420,19 @@ fn usage_block_end(tail: &str, current_label: &str) -> Option<usize> {
         .filter_map(|label| tail.get(current_label.len()..)?.find(label))
         .map(|idx| idx + current_label.len())
         .min()
-        .map(|idx| idx.min(4000))
+        .map(|idx| idx.min(USAGE_BLOCK_MAX_BYTES))
+}
+
+/// How much of the page after a usage label is searched for its numbers.
+const USAGE_BLOCK_MAX_BYTES: usize = 4000;
+
+/// Largest index no greater than `index` that is a char boundary of `text`.
+fn floor_char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
 }
 
 fn rate_window_from_usage_block(block: Option<&UsageBlock>) -> RateWindow {
@@ -861,5 +875,35 @@ mod tests {
         assert_eq!(session.reset_description.as_deref(), Some("resets in 2h"));
         assert_eq!(weekly.used_percent, 84.0);
         assert!(weekly.resets_at.is_some());
+    }
+
+    /// The last block has no following label, so it is cut at the byte cap.
+    /// When that byte is inside a multi-byte character the slice used to panic,
+    /// which killed the provider task on every refresh.
+    #[test]
+    fn usage_block_cap_inside_a_multibyte_character_does_not_panic() {
+        let provider = OllamaProvider::new();
+        let tail = format!("Weekly usage <span>84% used</span> {}", "日".repeat(2000));
+        assert!(
+            !tail.is_char_boundary(USAGE_BLOCK_MAX_BYTES),
+            "the fixture must put the cap inside a character"
+        );
+        let html = format!("<section>{tail}</section>");
+
+        let weekly = provider
+            .parse_usage_block(&["Weekly usage"], &html, Some(10080))
+            .expect("weekly block");
+        assert_eq!(weekly.used_percent, 84.0);
+    }
+
+    #[test]
+    fn floor_char_boundary_steps_back_to_the_start_of_the_character() {
+        let text = "a日b";
+        assert_eq!(floor_char_boundary(text, 0), 0);
+        assert_eq!(floor_char_boundary(text, 1), 1);
+        assert_eq!(floor_char_boundary(text, 2), 1);
+        assert_eq!(floor_char_boundary(text, 3), 1);
+        assert_eq!(floor_char_boundary(text, 4), 4);
+        assert_eq!(floor_char_boundary(text, 99), text.len());
     }
 }
