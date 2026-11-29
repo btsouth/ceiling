@@ -250,6 +250,9 @@ impl CommandRunner {
         match child.try_wait() {
             Ok(Some(status)) => status.code(),
             Ok(None) => {
+                // Take the whole tree: on Windows the child is often a `.cmd`
+                // shim whose real work runs in a process below it.
+                super::process_tree::kill_tree(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
                 None

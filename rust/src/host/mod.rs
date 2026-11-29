@@ -1,6 +1,7 @@
 //! Host module for process management and command execution
 
 pub mod command_runner;
+pub(crate) mod process_tree;
 pub mod session;
 pub mod tokio_cli;
 pub mod windows_system;

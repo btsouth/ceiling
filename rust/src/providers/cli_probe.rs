@@ -26,14 +26,16 @@ pub(crate) fn output_with_timeout(command: &mut Command, timeout: Duration) -> O
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     hide_windows_console(command);
+    crate::host::process_tree::contain(command);
 
     let mut child = command.spawn().ok()?;
     let stdout = child.stdout.take().map(spawn_reader);
     let stderr = child.stderr.take().map(spawn_reader);
 
     let deadline = Instant::now() + timeout;
-    // On timeout the readers are abandoned, not joined: a grandchild (an npm
-    // `.cmd` shim's node process) can keep the pipes open after the kill.
+    // On timeout the whole process tree is killed, so an npm `.cmd` shim's
+    // node process goes with it. The readers are still abandoned, not joined,
+    // in case something outside the tree holds the pipes open.
     let status = wait_with_deadline(&mut child, deadline)?;
     let grace = deadline
         .saturating_duration_since(Instant::now())
@@ -58,6 +60,7 @@ fn wait_with_deadline(child: &mut Child, deadline: Instant) -> Option<std::proce
             Ok(Some(status)) => return Some(status),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(POLL_INTERVAL),
             Ok(None) | Err(_) => {
+                crate::host::process_tree::kill_tree(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
                 return None;
@@ -150,6 +153,44 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "the probe must not wait for the child to finish"
+        );
+    }
+
+    /// The probe's direct child is often a shim (`cmd.exe` for an npm CLI).
+    /// Killing only that left the real process running after every timeout.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_timed_out_probe_takes_its_grandchild_with_it() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let pid_file = temp.path().join("grandchild.pid");
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(format!(
+            "sleep 120 & echo $! > '{}'; wait",
+            pid_file.display()
+        ));
+
+        let output = output_with_timeout(&mut command, Duration::from_secs(3));
+        assert!(output.is_none(), "the probe must time out");
+
+        let grandchild: u32 = std::fs::read_to_string(&pid_file)
+            .expect("the shell started its child before the deadline")
+            .trim()
+            .parse()
+            .expect("pid");
+        let still_running = || match std::fs::read_to_string(format!("/proc/{grandchild}/stat")) {
+            // A zombie waiting to be reaped is not running.
+            Ok(stat) => !stat
+                .rsplit_once(')')
+                .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
+            Err(_) => false,
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while still_running() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            !still_running(),
+            "the grandchild outlived the timed-out probe"
         );
     }
 

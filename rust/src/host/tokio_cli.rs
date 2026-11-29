@@ -99,6 +99,14 @@ async fn finish_child(child: &mut tokio::process::Child) {
     match child.try_wait() {
         Ok(Some(_)) => {}
         Ok(None) | Err(_) => {
+            // Take the whole tree: on Windows the child is often a `.cmd`
+            // shim whose real work runs in a process below it.
+            if let Some(pid) = child.id() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    super::process_tree::kill_tree(pid);
+                })
+                .await;
+            }
             let _ = child.start_kill();
             let _ = child.wait().await;
         }
