@@ -59,8 +59,14 @@ pub async fn output(cmd: &mut Command) -> std::io::Result<Output> {
 /// `kill_on_drop` still covers cancel of this future itself (outer fetch timeout).
 pub async fn output_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Output, Error> {
     configure(cmd);
+    // A fetch never reads input. A null stdin also keeps a child in its own
+    // process group (below) from stopping on a terminal read.
+    cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
+    // Unix: lead a process group, so a timeout kills what the CLI started and
+    // not only the CLI itself.
+    super::process_tree::contain(cmd.as_std_mut());
     let mut child = cmd.spawn()?;
 
     let mut stdout = child.stdout.take();
@@ -99,6 +105,14 @@ async fn finish_child(child: &mut tokio::process::Child) {
     match child.try_wait() {
         Ok(Some(_)) => {}
         Ok(None) | Err(_) => {
+            // Take the whole tree: on Windows the child is often a `.cmd`
+            // shim whose real work runs in a process below it.
+            if let Some(pid) = child.id() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    super::process_tree::kill_tree(pid);
+                })
+                .await;
+            }
             let _ = child.start_kill();
             let _ = child.wait().await;
         }
@@ -261,6 +275,28 @@ mod tests {
             wait_until(|| !process_is_live(pid)).await,
             "sleeper {pid} should be gone after kill+wait"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn output_with_timeout_takes_the_grandchild_with_it() {
+        use crate::host::process_tree::test_support;
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let pid_file = temp.path().join("grandchild.pid");
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg(test_support::grandchild_script(&pid_file));
+
+        let error = output_with_timeout(&mut cmd, Duration::from_secs(2))
+            .await
+            .expect_err("the shell waits on its sleeper");
+        assert!(matches!(error, Error::TimedOut));
+        let pid_file = pid_file.clone();
+        let exited = tokio::task::spawn_blocking(move || test_support::grandchild_exits(&pid_file))
+            .await
+            .expect("join");
+        assert!(exited, "the grandchild outlived the timed-out fetch");
     }
 
     #[tokio::test]

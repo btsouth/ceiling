@@ -260,6 +260,12 @@ export default function FloatBarSettingsSection({ settings, saving, set }: Props
     set({ taskbarAccountByProvider: next });
   };
 
+  // The provider list, the account pin and the inline reset are read by both
+  // the taskbar strip and the floating bar. Gating them on the taskbar strip
+  // alone left floating-bar-only users unable to configure their bar.
+  const stripSurfaceEnabled =
+    settings.taskbarWidgetEnabled || settings.floatBarEnabled;
+
   return (
     <>
       <section className="settings-section">
@@ -309,7 +315,7 @@ export default function FloatBarSettingsSection({ settings, saving, set }: Props
             <Toggle
               checked={settings.floatBarShowResetInline}
               ariaLabel={t("ShowResetTimeInline")}
-              disabled={saving || !settings.taskbarWidgetEnabled}
+              disabled={saving || !stripSurfaceEnabled}
               onChange={(v) => set({ floatBarShowResetInline: v })}
             />
           </Field>
@@ -361,7 +367,7 @@ export default function FloatBarSettingsSection({ settings, saving, set }: Props
                             checked={checked}
                             disabled={
                               saving ||
-                              !settings.taskbarWidgetEnabled ||
+                              !stripSurfaceEnabled ||
                               lastChecked ||
                               (atCap && !checked)
                             }
@@ -419,7 +425,7 @@ export default function FloatBarSettingsSection({ settings, saving, set }: Props
                           <select
                             className="select"
                             aria-label={formatLocale(t("StripTaskbarAccount"), providerLabel(id))}
-                            disabled={saving || !settings.taskbarWidgetEnabled}
+                            disabled={saving || !stripSurfaceEnabled}
                             value={pinnedAccounts[id] ?? ""}
                             onChange={(e) =>
                               setPinnedAccount(id, e.target.value)

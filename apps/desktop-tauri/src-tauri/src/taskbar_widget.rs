@@ -51,6 +51,131 @@ struct ProviderReadout {
     named_label: Option<String>,
     /// Tile-width spelling of `named_label` for strips too narrow for it.
     named_label_compact: Option<String>,
+    /// How close the shown window is to its limit, by the user's warning
+    /// thresholds. Colours the headline so 4% left does not look like 80% left.
+    level: StripLevel,
+    /// Localized "Stale" when the reading is old or its latest refresh failed.
+    /// Takes the reset's place on the detail line.
+    stale_label: Option<String>,
+}
+
+/// Urgency of the reading a tile shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum StripLevel {
+    #[default]
+    Normal,
+    Warning,
+    Critical,
+}
+
+/// Urgency for the tile, using the same rule as the floating bar's pill tone
+/// (`FloatBar.tsx`): exhausted or at the critical threshold is critical, at the
+/// warning threshold is a warning, and a tracked window that dropped out of the
+/// response is a caution rather than a healthy 0%.
+fn strip_level(
+    readout: &ConstrainingReadout<'_>,
+    high_usage_threshold: f64,
+    critical_usage_threshold: f64,
+) -> StripLevel {
+    if let Some(state) = readout.named_state {
+        return if state == "unavailable" && readout.label != Some("DSH") {
+            StripLevel::Warning
+        } else {
+            StripLevel::Normal
+        };
+    }
+    let remaining = readout.window.remaining_percent.clamp(0.0, 100.0);
+    if readout.window.is_exhausted || remaining <= 100.0 - critical_usage_threshold {
+        StripLevel::Critical
+    } else if remaining <= 100.0 - high_usage_threshold {
+        StripLevel::Warning
+    } else {
+        StripLevel::Normal
+    }
+}
+
+/// Age past which a reading is shown as stale, matching `STALE_AFTER_MS` in
+/// `capacityPresentation.ts`.
+const STRIP_STALE_AFTER_SECS: i64 = 10 * 60;
+
+/// How old a reading may be before the tile marks it stale.
+///
+/// Ten minutes, like the web surfaces, but never less than two refresh
+/// intervals: with a 15-minute interval a healthy tile would otherwise turn
+/// stale for the last third of every cycle.
+fn strip_stale_after(refresh_interval_secs: u64) -> chrono::Duration {
+    let two_intervals = i64::try_from(refresh_interval_secs.saturating_mul(2)).unwrap_or(i64::MAX);
+    chrono::Duration::seconds(STRIP_STALE_AFTER_SECS.max(two_intervals))
+}
+
+/// Whether the tile should say its numbers are not current: the latest refresh
+/// failed and an earlier reading is still shown, or the reading is simply old
+/// (the machine slept, the refresh loop is not running).
+fn snapshot_is_stale(
+    snapshot: &crate::commands::ProviderUsageSnapshot,
+    now: chrono::DateTime<chrono::Utc>,
+    stale_after: chrono::Duration,
+) -> bool {
+    if snapshot.stale_error.is_some() {
+        return true;
+    }
+    chrono::DateTime::parse_from_rfc3339(&snapshot.updated_at)
+        .is_ok_and(|updated| now.signed_duration_since(updated) > stale_after)
+}
+
+/// Detail-line spellings for a stale tile, widest first. The stale marker
+/// outlives the window name: when only one fits, "Stale" matters more.
+fn stale_detail_spellings(window_label: &str, stale_label: &str) -> Vec<String> {
+    let window_label = window_label.trim();
+    if window_label.is_empty() {
+        return vec![stale_label.to_string()];
+    }
+    vec![
+        format!("{window_label} · {stale_label}"),
+        stale_label.to_string(),
+    ]
+}
+
+const fn colorref(red: u8, green: u8, blue: u8) -> u32 {
+    red as u32 | ((green as u32) << 8) | ((blue as u32) << 16)
+}
+
+/// Text colours for one tile as GDI `COLORREF`s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StripTextColors {
+    headline: u32,
+    detail: u32,
+}
+
+/// Headline follows urgency, the detail line follows freshness.
+///
+/// Amber and red are the `--state-stale` / `--state-error` pair from
+/// `docs/CEILING_UI.md`, in the variant that reads on the current taskbar:
+/// `dark_text` means a light taskbar.
+fn strip_text_colors(dark_text: bool, level: StripLevel, stale: bool) -> StripTextColors {
+    let base = if dark_text {
+        colorref(24, 24, 24)
+    } else {
+        colorref(255, 255, 255)
+    };
+    let amber = if dark_text {
+        colorref(180, 83, 9)
+    } else {
+        colorref(245, 158, 11)
+    };
+    let red = if dark_text {
+        colorref(220, 38, 38)
+    } else {
+        colorref(248, 113, 113)
+    };
+    StripTextColors {
+        headline: match level {
+            StripLevel::Normal => base,
+            StripLevel::Warning => amber,
+            StripLevel::Critical => red,
+        },
+        detail: if stale { amber } else { base },
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -135,7 +260,9 @@ impl<'a> ConstrainingReadout<'a> {
 /// Match by id only. Sweep: Cursor writes 0% primary plus an inactive row
 /// (`cursor-plan` / `cursor-monthly`); Claude does the same for a missing
 /// Session (`claude-session`, SBS-1040).
-fn primary_named_state(snapshot: &crate::commands::ProviderUsageSnapshot) -> Option<&str> {
+pub(crate) fn primary_named_state(
+    snapshot: &crate::commands::ProviderUsageSnapshot,
+) -> Option<&str> {
     let row = snapshot.inactive_rate_windows.iter().find(|row| {
         row.id == "cursor-plan"
             || row.id == "cursor-monthly"
@@ -534,6 +661,27 @@ fn constraining_readout(
 /// the automatic choice when it does not, so a missing lane never blanks a
 /// tile. ExtraUsage / Average / Credits have no single window a percentage
 /// tile can show, so they keep the automatic ranking too.
+/// The window a one-line glance surface shows for a provider: the same one
+/// the strip tile shows, so the tray tooltip cannot disagree with it.
+pub(crate) struct GlanceReadout<'a> {
+    pub label: Option<&'a str>,
+    pub window: &'a crate::commands::RateWindowSnapshot,
+    /// "unavailable" / "notEnforced" when the percent is a placeholder.
+    pub named_state: Option<&'a str>,
+}
+
+pub(crate) fn glance_readout<'a>(
+    snapshot: &'a crate::commands::ProviderUsageSnapshot,
+    preference: codexbar::settings::MetricPreference,
+) -> GlanceReadout<'a> {
+    let readout = preferred_readout(snapshot, preference);
+    GlanceReadout {
+        label: readout.label,
+        window: readout.window,
+        named_state: readout.named_state,
+    }
+}
+
 fn preferred_readout<'a>(
     snapshot: &'a crate::commands::ProviderUsageSnapshot,
     preference: codexbar::settings::MetricPreference,
@@ -577,7 +725,7 @@ fn preferred_readout<'a>(
 /// When `preferred_account_id` is set and that account is in the cache, use it.
 /// Otherwise pick the account closest to its constraining limit (stable across
 /// fetch order).
-fn select_strip_snapshot<'a, I>(
+pub(crate) fn select_strip_snapshot<'a, I>(
     cache: I,
     provider_id: &str,
     preferred_account_id: Option<&str>,
@@ -1336,6 +1484,8 @@ mod windows_host {
             .lock()
             .map_err(|_| "Ceiling provider state is poisoned".to_string())?;
 
+        let now = chrono::Utc::now();
+        let stale_after = strip_stale_after(settings.refresh_interval_secs);
         let providers = preferred_ids
             .into_iter()
             .map(|provider_id| {
@@ -1369,6 +1519,26 @@ mod windows_host {
                     spend.and_then(|amount| strip_amount_label(amount, settings.show_as_used));
                 let amount_label_compact =
                     spend.and_then(|amount| compact_amount_label(amount, settings.show_as_used));
+                let level = constraining
+                    .map(|readout| {
+                        strip_level(
+                            &readout,
+                            settings.high_usage_threshold,
+                            settings.critical_usage_threshold,
+                        )
+                    })
+                    .unwrap_or_default();
+                // An old reading, or one kept after a failed refresh, must not
+                // look live: the detail line says so.
+                let stale = snapshot
+                    .filter(|snapshot| snapshot.error.is_none())
+                    .is_some_and(|snapshot| snapshot_is_stale(snapshot, now, stale_after));
+                let stale_label = stale.then(|| {
+                    codexbar::locale::get_text(
+                        settings.ui_language,
+                        codexbar::locale::LocaleKey::FreshnessStale,
+                    )
+                });
                 ProviderReadout {
                     provider_id,
                     percent,
@@ -1394,6 +1564,8 @@ mod windows_host {
                         .and_then(|readout| strip_named_label(&readout, settings.ui_language)),
                     named_label_compact: constraining
                         .and_then(|readout| compact_named_label(&readout, settings.ui_language)),
+                    level,
+                    stale_label,
                 }
             })
             .collect();
@@ -1820,14 +1992,13 @@ mod windows_host {
         let count = i32::try_from(model.providers.len()).unwrap_or(1).max(1);
         let item_width = (rect.right - rect.left) / count;
         let middle = (rect.bottom - rect.top) / 2;
-        let text_color = if model.dark_text {
-            rgb(24, 24, 24)
-        } else {
-            rgb(255, 255, 255)
-        };
-
         for (index, provider) in model.providers.iter().enumerate() {
             let item_left = i32::try_from(index).unwrap_or(0) * item_width;
+            let text_colors = strip_text_colors(
+                model.dark_text,
+                provider.level,
+                provider.stale_label.is_some(),
+            );
             let color = provider_color(&provider.provider_id, model.dark_text);
             const ICON_WIDTH: i32 = 16;
             const ICON_TEXT_GAP: i32 = 5;
@@ -1885,7 +2056,7 @@ mod windows_host {
                 )
             };
             unsafe {
-                SetTextColor(hdc, text_color);
+                SetTextColor(hdc, text_colors.headline);
                 TextOutW(
                     hdc,
                     primary_left + ICON_WIDTH + ICON_TEXT_GAP,
@@ -1897,7 +2068,10 @@ mod windows_host {
 
             // Window label (+ optional reset). Account identity is flyout-only
             // so long tags don't collide with the next tile.
-            let spellings = detail_spellings(&provider.window_label, provider.reset.as_deref());
+            let spellings = match provider.stale_label.as_deref() {
+                Some(stale_label) => stale_detail_spellings(&provider.window_label, stale_label),
+                None => detail_spellings(&provider.window_label, provider.reset.as_deref()),
+            };
             unsafe {
                 // Measure in the font the line is actually drawn in, not the
                 // headline one selected above.
@@ -1907,7 +2081,7 @@ mod windows_host {
                     text_width(hdc, &wide_without_nul(text))
                 });
                 let detail = wide_without_nul(chosen);
-                SetTextColor(hdc, text_color);
+                SetTextColor(hdc, text_colors.detail);
                 let detail_width = text_width(hdc, &detail);
                 TextOutW(
                     hdc,
@@ -3508,7 +3682,194 @@ mod tests {
             account_tint: None,
             fetch_duration_ms: None,
             wayfinder_usage: None,
+            stale_error: None,
         }
+    }
+
+    /// The native strip drew every headline in one colour, so 4% left looked
+    /// exactly like 80% left. The thresholds are the float bar's.
+    #[test]
+    fn strip_level_follows_the_warning_and_critical_thresholds() {
+        let level = |used: f64| {
+            let window = rate_window(used, Some(300));
+            strip_level(
+                &ConstrainingReadout::new(Some("Session"), &window),
+                85.0,
+                90.0,
+            )
+        };
+        assert_eq!(level(20.0), StripLevel::Normal);
+        assert_eq!(level(84.0), StripLevel::Normal);
+        assert_eq!(level(85.0), StripLevel::Warning);
+        assert_eq!(level(89.0), StripLevel::Warning);
+        assert_eq!(level(90.0), StripLevel::Critical);
+        assert_eq!(level(96.0), StripLevel::Critical);
+    }
+
+    #[test]
+    fn an_exhausted_window_is_critical_whatever_its_percent() {
+        let mut window = rate_window(50.0, Some(300));
+        window.is_exhausted = true;
+        assert_eq!(
+            strip_level(
+                &ConstrainingReadout::new(Some("Session"), &window),
+                85.0,
+                90.0
+            ),
+            StripLevel::Critical
+        );
+    }
+
+    /// A placeholder window is 0% used on paper. It must not read as healthy,
+    /// and "not enforced" must not read as a warning.
+    #[test]
+    fn named_states_are_coloured_by_state_not_by_the_placeholder_percent() {
+        let window = rate_window(0.0, Some(300));
+        let named = |label, state| ConstrainingReadout {
+            label: Some(label),
+            window: &window,
+            amount: None,
+            named_state: Some(state),
+        };
+        assert_eq!(
+            strip_level(&named("Session", "unavailable"), 85.0, 90.0),
+            StripLevel::Warning
+        );
+        assert_eq!(
+            strip_level(&named("Monthly", "notEnforced"), 85.0, 90.0),
+            StripLevel::Normal
+        );
+        assert_eq!(
+            strip_level(&named("DSH", "unavailable"), 85.0, 90.0),
+            StripLevel::Normal,
+            "DeepSeek Harness reports totals, not a dropped window"
+        );
+    }
+
+    fn at(timestamp: &str) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339(timestamp)
+            .expect("timestamp")
+            .with_timezone(&chrono::Utc)
+    }
+
+    /// After sleep and resume the tile kept showing old numbers as if live.
+    #[test]
+    fn an_old_reading_is_stale_and_a_recent_one_is_not() {
+        let mut snapshot = snap("claude", None, 40.0);
+        snapshot.updated_at = "2026-07-21T00:00:00Z".into();
+        let stale_after = strip_stale_after(300);
+
+        assert!(!snapshot_is_stale(
+            &snapshot,
+            at("2026-07-21T00:09:00Z"),
+            stale_after
+        ));
+        assert!(snapshot_is_stale(
+            &snapshot,
+            at("2026-07-21T00:11:00Z"),
+            stale_after
+        ));
+    }
+
+    /// A reading kept after a failed refresh is stale at once, however recent.
+    #[test]
+    fn a_reading_kept_after_a_failed_refresh_is_stale_immediately() {
+        let mut snapshot = snap("claude", None, 40.0);
+        snapshot.updated_at = "2026-07-21T00:00:00Z".into();
+        snapshot.stale_error = Some("Timeout".into());
+
+        assert!(snapshot_is_stale(
+            &snapshot,
+            at("2026-07-21T00:00:30Z"),
+            strip_stale_after(300)
+        ));
+    }
+
+    #[test]
+    fn the_stale_cutoff_is_never_shorter_than_two_refresh_intervals() {
+        assert_eq!(strip_stale_after(0), chrono::Duration::minutes(10));
+        assert_eq!(strip_stale_after(300), chrono::Duration::minutes(10));
+        assert_eq!(strip_stale_after(900), chrono::Duration::minutes(30));
+
+        // With a 15-minute interval a 12-minute-old reading is still current.
+        let mut snapshot = snap("claude", None, 40.0);
+        snapshot.updated_at = "2026-07-21T00:00:00Z".into();
+        assert!(!snapshot_is_stale(
+            &snapshot,
+            at("2026-07-21T00:12:00Z"),
+            strip_stale_after(900)
+        ));
+    }
+
+    #[test]
+    fn an_unreadable_timestamp_is_not_treated_as_stale() {
+        let snapshot = snap("claude", None, 40.0);
+        assert_eq!(snapshot.updated_at, "");
+        assert!(!snapshot_is_stale(
+            &snapshot,
+            at("2026-07-21T00:00:00Z"),
+            strip_stale_after(300)
+        ));
+    }
+
+    #[test]
+    fn a_stale_detail_line_keeps_the_marker_when_the_window_name_does_not_fit() {
+        assert_eq!(
+            stale_detail_spellings("Weekly", "Stale"),
+            vec!["Weekly · Stale".to_string(), "Stale".to_string()]
+        );
+        assert_eq!(
+            stale_detail_spellings("  ", "Stale"),
+            vec!["Stale".to_string()]
+        );
+    }
+
+    #[test]
+    fn headline_colour_follows_urgency_and_detail_colour_follows_freshness() {
+        for dark_text in [false, true] {
+            let normal = strip_text_colors(dark_text, StripLevel::Normal, false);
+            let warning = strip_text_colors(dark_text, StripLevel::Warning, false);
+            let critical = strip_text_colors(dark_text, StripLevel::Critical, false);
+            assert_eq!(normal.headline, normal.detail);
+            assert_ne!(warning.headline, normal.headline);
+            assert_ne!(critical.headline, normal.headline);
+            assert_ne!(critical.headline, warning.headline);
+            // Urgency never tints the quiet detail line.
+            assert_eq!(warning.detail, normal.detail);
+            assert_eq!(critical.detail, normal.detail);
+
+            let stale = strip_text_colors(dark_text, StripLevel::Critical, true);
+            assert_eq!(stale.headline, critical.headline, "stale keeps the urgency");
+            assert_ne!(
+                stale.detail, normal.detail,
+                "stale is visible on the detail line"
+            );
+        }
+        assert_eq!(
+            strip_text_colors(false, StripLevel::Normal, false).headline,
+            colorref(255, 255, 255)
+        );
+        assert_eq!(
+            strip_text_colors(true, StripLevel::Normal, false).headline,
+            colorref(24, 24, 24)
+        );
+    }
+
+    /// The tray tooltip reads this, so it must be the strip's own choice.
+    #[test]
+    fn glance_readout_is_the_window_the_tile_shows() {
+        let mut claude = snap("claude", None, 0.0);
+        claude.secondary = Some(rate_window(100.0, Some(10_080)));
+        claude.secondary_label = Some("Weekly".into());
+
+        let readout = glance_readout(&claude, codexbar::settings::MetricPreference::Automatic);
+        assert_eq!(readout.label, Some("Weekly"));
+        assert_eq!(readout.window.used_percent, 100.0);
+        assert_eq!(readout.named_state, None);
+
+        let pinned = glance_readout(&claude, codexbar::settings::MetricPreference::Session);
+        assert_eq!(pinned.label, Some("Session"));
+        assert_eq!(pinned.window.used_percent, 0.0);
     }
 
     #[test]

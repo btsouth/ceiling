@@ -1012,6 +1012,7 @@ mod tests {
             account_tint: None,
             fetch_duration_ms: None,
             wayfinder_usage: None,
+            stale_error: None,
         }
     }
 

@@ -168,6 +168,21 @@ pub struct ProviderUsageSnapshot {
     pub account_tint: Option<String>,
     pub fetch_duration_ms: Option<u128>,
     pub wayfinder_usage: Option<codexbar::core::WayfinderUsageSnapshot>,
+    /// Why the latest refresh failed, when this row is still showing the last
+    /// reading that succeeded. `error` stays `None` in that case: the windows
+    /// and `updated_at` are the old reading's, so surfaces keep the numbers and
+    /// mark them stale instead of blanking the provider. `error` alone means
+    /// there is no reading to show.
+    #[serde(default)]
+    pub stale_error: Option<String>,
+}
+
+impl ProviderUsageSnapshot {
+    /// True when this row is a kept earlier reading and the latest refresh
+    /// failed.
+    pub(crate) fn is_retained_after_failure(&self) -> bool {
+        self.error.is_none() && self.stale_error.is_some()
+    }
 }
 
 pub(crate) fn filter_hidden_codex_spark_rows(
@@ -431,6 +446,7 @@ impl ProviderUsageSnapshot {
             account_tint: None,
             fetch_duration_ms: None,
             wayfinder_usage: result.wayfinder_usage.clone(),
+            stale_error: None,
         }
     }
 
@@ -479,6 +495,7 @@ impl ProviderUsageSnapshot {
             account_tint: None,
             fetch_duration_ms: None,
             wayfinder_usage: None,
+            stale_error: None,
         }
     }
 }

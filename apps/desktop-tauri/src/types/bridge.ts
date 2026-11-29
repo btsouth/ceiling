@@ -519,6 +519,13 @@ export interface ProviderUsageSnapshot {
   accountTint?: string | null;
   fetchDurationMs?: number | null;
   wayfinderUsage?: WayfinderUsageSnapshot | null;
+  /**
+   * Why the latest refresh failed, when this row still shows the last reading
+   * that succeeded. `error` stays null in that case: the windows and
+   * `updatedAt` are the earlier reading's, so surfaces keep the numbers and
+   * mark them stale. `error` alone means there is no reading to show.
+   */
+  staleError?: string | null;
 }
 
 export interface WayfinderRouteSummary {

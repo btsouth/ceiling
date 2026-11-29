@@ -349,6 +349,12 @@ pub fn current_version() -> &'static str {
     CURRENT_VERSION
 }
 
+/// How long the update client waits for a connection before giving up.
+const UPDATE_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long an update download may go without receiving any bytes.
+const DOWNLOAD_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Get the download directory for updates
 fn get_download_dir() -> Option<PathBuf> {
     dirs::cache_dir().map(|p| p.join("Ceiling").join("updates"))
@@ -420,16 +426,17 @@ fn expected_update_sha256(update_info: &UpdateInfo) -> Result<&str, String> {
 fn update_http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .user_agent("Ceiling")
+        .connect_timeout(UPDATE_CONNECT_TIMEOUT)
         .build()
         .map_err(|e| format!("Failed to create HTTP client: {}", e))
 }
 
 async fn start_download(download_url: &str) -> Result<reqwest::Response, String> {
-    let response = update_http_client()?
-        .get(download_url)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to start download: {}", e))?;
+    let response = await_response_headers(
+        update_http_client()?.get(download_url).send(),
+        DOWNLOAD_STALL_TIMEOUT,
+    )
+    .await?;
 
     if response.status().is_success() {
         Ok(response)
@@ -441,24 +448,90 @@ async fn start_download(download_url: &str) -> Result<reqwest::Response, String>
     }
 }
 
+/// Wait for the response headers, failing after `timeout`.
+///
+/// `connect_timeout` only covers the connection. A server that accepts it and
+/// then never answers kept `send()` waiting forever, with the state stuck at
+/// Downloading. The body has its own per-chunk deadline, so a healthy large
+/// download can still take as long as it needs.
+async fn await_response_headers<F, T, E>(send: F, timeout: std::time::Duration) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+    E: std::fmt::Display,
+{
+    tokio::time::timeout(timeout, send)
+        .await
+        .map_err(|_| {
+            format!(
+                "Failed to start download: no response for {} seconds",
+                timeout.as_secs()
+            )
+        })?
+        .map_err(|e| format!("Failed to start download: {}", e))
+}
+
 async fn write_download_response(
     response: reqwest::Response,
     file_path: &Path,
     progress_tx: &watch::Sender<UpdateState>,
 ) -> Result<(), String> {
+    let total_size = response.content_length().unwrap_or(0);
+    let result = write_download_stream(
+        response.bytes_stream(),
+        total_size,
+        file_path,
+        progress_tx,
+        DOWNLOAD_STALL_TIMEOUT,
+    )
+    .await;
+    if result.is_err() {
+        // A partial installer is never applied; do not leave it in staging.
+        let _ = tokio::fs::remove_file(file_path).await;
+    }
+    result
+}
+
+/// Copy a download body to disk, failing if no bytes arrive for `stall_timeout`.
+///
+/// A connection that dies without a reset (sleep and resume, a Wi-Fi roam, a
+/// dropped VPN) never ends the stream. Without the per-chunk deadline the task
+/// waited forever, the state stayed at Downloading, and every later check and
+/// download was skipped until the app was restarted.
+async fn write_download_stream<S, B, E>(
+    mut stream: S,
+    total_size: u64,
+    file_path: &Path,
+    progress_tx: &watch::Sender<UpdateState>,
+    stall_timeout: std::time::Duration,
+) -> Result<(), String>
+where
+    S: futures::Stream<Item = Result<B, E>> + Unpin,
+    B: AsRef<[u8]>,
+    E: std::fmt::Display,
+{
     use futures::StreamExt;
     use tokio::io::AsyncWriteExt;
 
-    let total_size = response.content_length().unwrap_or(0);
     let mut downloaded: u64 = 0;
-    let mut stream = response.bytes_stream();
     let mut file = tokio::fs::File::create(file_path)
         .await
         .map_err(|e| format!("Failed to create file: {}", e))?;
 
-    while let Some(chunk) = stream.next().await {
+    loop {
+        let next = tokio::time::timeout(stall_timeout, stream.next())
+            .await
+            .map_err(|_| {
+                format!(
+                    "Download stalled: no data received for {} seconds",
+                    stall_timeout.as_secs()
+                )
+            })?;
+        let Some(chunk) = next else {
+            break;
+        };
         let chunk = chunk.map_err(|e| format!("Error downloading chunk: {}", e))?;
-        file.write_all(&chunk)
+        let chunk = chunk.as_ref();
+        file.write_all(chunk)
             .await
             .map_err(|e| format!("Failed to write chunk: {}", e))?;
 
@@ -645,6 +718,37 @@ pub fn start_background_download(
 ///
 /// The installer should handle upgrading the application while it's closed.
 pub fn apply_update(installer_path: &PathBuf) -> Result<(), String> {
+    apply_update_then(installer_path, AfterInstall::Relaunch)
+}
+
+/// What the update helper does once the installer has finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterInstall {
+    /// "Install and restart": bring Ceiling back, also when the installer
+    /// failed, so the user is not left without the app.
+    Relaunch,
+    /// Install on quit: the user asked to quit, so Ceiling stays closed.
+    StayClosed,
+}
+
+/// Apply a downloaded update and exit, choosing what happens afterwards.
+pub fn apply_update_then(
+    installer_path: &PathBuf,
+    after_install: AfterInstall,
+) -> Result<(), String> {
+    launch_update_installer(installer_path, after_install)?;
+
+    // Exit the application to allow the installer to proceed
+    std::process::exit(0);
+}
+
+/// Verify the staged installer and start the helper that runs it once this
+/// process has exited. Returns without exiting, so a caller that is already
+/// quitting can finish its normal shutdown.
+pub fn launch_update_installer(
+    installer_path: &PathBuf,
+    after_install: AfterInstall,
+) -> Result<(), String> {
     // Verify the file exists
     if !installer_path.exists() {
         return Err(format!("Installer not found: {:?}", installer_path));
@@ -678,7 +782,11 @@ pub fn apply_update(installer_path: &PathBuf) -> Result<(), String> {
             &std::env::current_exe()
                 .map_err(|e| format!("Failed to determine current executable for restart: {e}"))?,
         ),
+        after_install,
     )?;
+
+    #[cfg(not(target_os = "windows"))]
+    let _ = after_install;
 
     #[cfg(not(target_os = "windows"))]
     {
@@ -689,8 +797,7 @@ pub fn apply_update(installer_path: &PathBuf) -> Result<(), String> {
             .map_err(|e| format!("Failed to launch installer: {}", e))?;
     }
 
-    // Exit the application to allow the installer to proceed
-    std::process::exit(0);
+    Ok(())
 }
 
 /// Where the official installer puts Ceiling, as recorded by its own
@@ -783,7 +890,11 @@ fn windows_update_relaunch_path(current_exe: &Path) -> PathBuf {
 }
 
 #[cfg(target_os = "windows")]
-fn spawn_windows_installer(installer_path: &Path, relaunch_path: &Path) -> Result<(), String> {
+fn spawn_windows_installer(
+    installer_path: &Path,
+    relaunch_path: &Path,
+    after_install: AfterInstall,
+) -> Result<(), String> {
     use std::process::Command;
 
     let plan = windows_installer_launch_plan(installer_path)?;
@@ -795,20 +906,25 @@ fn spawn_windows_installer(installer_path: &Path, relaunch_path: &Path) -> Resul
             "-WindowStyle",
             "Hidden",
             "-Command",
-            &windows_installer_apply_script(&plan, std::process::id(), relaunch_path),
+            &windows_installer_apply_script(
+                &plan,
+                std::process::id(),
+                relaunch_path,
+                after_install,
+            ),
         ])
         .spawn()
         .map_err(|e| format!("Failed to launch installer: {}", e))?;
     Ok(())
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 struct WindowsInstallerLaunchPlan {
     program: PathBuf,
     args: Vec<std::ffi::OsString>,
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn windows_installer_launch_plan(
     installer_path: &Path,
 ) -> Result<WindowsInstallerLaunchPlan, String> {
@@ -844,26 +960,40 @@ fn windows_installer_launch_plan(
     })
 }
 
-#[cfg(target_os = "windows")]
+/// The PowerShell helper that outlives Ceiling: wait for this process to
+/// exit, run the installer, then relaunch if asked to.
+///
+/// With [`AfterInstall::Relaunch`] the relaunch does not depend on the
+/// installer's exit code. A failed silent install (a locked file, a cancelled
+/// elevation prompt) used to leave Ceiling closed with no message; starting the
+/// copy that is still on disk at least puts the app back.
+#[cfg(any(target_os = "windows", test))]
 fn windows_installer_apply_script(
     plan: &WindowsInstallerLaunchPlan,
     current_pid: u32,
     relaunch_path: &Path,
+    after_install: AfterInstall,
 ) -> String {
-    format!(
+    let install = format!(
         "Wait-Process -Id {current_pid} -ErrorAction SilentlyContinue; \
-         $p = Start-Process -FilePath {} -ArgumentList {} -PassThru -Wait; \
-         if ($p.ExitCode -eq 0 -and (Test-Path {})) {{ \
-           Start-Process -FilePath {} -ArgumentList @('menubar') \
-         }}",
+         $p = Start-Process -FilePath {} -ArgumentList {} -PassThru -Wait",
         powershell_single_quoted(&plan.program.to_string_lossy()),
         powershell_argument_list(&plan.args),
-        powershell_single_quoted(&relaunch_path.to_string_lossy()),
-        powershell_single_quoted(&relaunch_path.to_string_lossy()),
-    )
+    );
+    match after_install {
+        AfterInstall::StayClosed => install,
+        AfterInstall::Relaunch => format!(
+            "{install}; \
+             if (Test-Path {}) {{ \
+               Start-Process -FilePath {} -ArgumentList @('menubar') \
+             }}",
+            powershell_single_quoted(&relaunch_path.to_string_lossy()),
+            powershell_single_quoted(&relaunch_path.to_string_lossy()),
+        ),
+    }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn powershell_argument_list(args: &[std::ffi::OsString]) -> String {
     let args = args
         .iter()
@@ -873,7 +1003,7 @@ fn powershell_argument_list(args: &[std::ffi::OsString]) -> String {
     format!("@({args})")
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn powershell_single_quoted(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
@@ -1480,14 +1610,14 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "windows")]
     #[test]
     fn windows_apply_script_waits_for_current_process_before_installing() {
         let path = PathBuf::from(r"C:\Temp\Ceiling-1.2.3-Setup.exe");
         let relaunch_path = PathBuf::from(r"C:\Program Files\Ceiling\ceiling.exe");
         let plan = windows_installer_launch_plan(&path).expect("launch plan");
 
-        let script = windows_installer_apply_script(&plan, 12345, &relaunch_path);
+        let script =
+            windows_installer_apply_script(&plan, 12345, &relaunch_path, AfterInstall::Relaunch);
 
         assert!(script.contains("Wait-Process -Id 12345"));
         assert!(script.contains(r"Start-Process -FilePath 'C:\Temp\Ceiling-1.2.3-Setup.exe'"));
@@ -1496,6 +1626,143 @@ mod tests {
         ));
         assert!(script.contains("-PassThru -Wait"));
         assert!(script.contains(r"Start-Process -FilePath 'C:\Program Files\Ceiling\ceiling.exe' -ArgumentList @('menubar')"));
+    }
+
+    /// Install on quit: the user quit, so the helper must not start Ceiling again.
+    #[test]
+    fn install_on_quit_script_installs_without_relaunching() {
+        let path = PathBuf::from(r"C:\Temp\Ceiling-1.2.3-Setup.exe");
+        let relaunch_path = PathBuf::from(r"C:\Program Files\Ceiling\ceiling.exe");
+        let plan = windows_installer_launch_plan(&path).expect("launch plan");
+
+        let script =
+            windows_installer_apply_script(&plan, 12345, &relaunch_path, AfterInstall::StayClosed);
+
+        assert!(script.contains("Wait-Process -Id 12345"));
+        assert!(script.contains(r"Start-Process -FilePath 'C:\Temp\Ceiling-1.2.3-Setup.exe'"));
+        assert!(script.contains("-PassThru -Wait"));
+        assert!(!script.contains("ceiling.exe"), "{script}");
+        assert!(!script.contains("menubar"), "{script}");
+    }
+
+    /// A failed silent install used to leave Ceiling closed: the relaunch was
+    /// only run for exit code 0.
+    #[test]
+    fn restart_script_relaunches_even_when_the_installer_fails() {
+        let path = PathBuf::from(r"C:\Temp\Ceiling-1.2.3-Setup.exe");
+        let relaunch_path = PathBuf::from(r"C:\Program Files\Ceiling\ceiling.exe");
+        let plan = windows_installer_launch_plan(&path).expect("launch plan");
+
+        let script =
+            windows_installer_apply_script(&plan, 12345, &relaunch_path, AfterInstall::Relaunch);
+
+        assert!(!script.contains("ExitCode"), "{script}");
+        assert!(
+            script.contains(r"if (Test-Path 'C:\Program Files\Ceiling\ceiling.exe')"),
+            "{script}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stalled_download_fails_instead_of_waiting_forever() {
+        use futures::StreamExt;
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("Ceiling-99.0.0-Setup.exe");
+        let (tx, _rx) = watch::channel(UpdateState::Available);
+        let body = futures::stream::iter([Ok::<_, String>(b"first chunk".to_vec())])
+            .chain(futures::stream::pending());
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            write_download_stream(body, 1024, &path, &tx, std::time::Duration::from_millis(50)),
+        )
+        .await
+        .expect("a stalled stream must end on its own deadline");
+
+        let error = result.expect_err("a stall is a failed download");
+        assert!(error.contains("Download stalled"), "{error}");
+    }
+
+    /// A server that accepts the connection and never answers used to keep
+    /// the download waiting for headers forever.
+    #[tokio::test]
+    async fn a_server_that_never_answers_fails_the_download() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!(
+            "http://{}/Ceiling-Setup.exe",
+            listener.local_addr().unwrap()
+        );
+        // Accept and hold the connection without ever writing a response.
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("accept");
+            std::future::pending::<()>().await;
+            drop(socket);
+        });
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            await_response_headers(
+                update_http_client().unwrap().get(&url).send(),
+                std::time::Duration::from_millis(200),
+            ),
+        )
+        .await
+        .expect("the header wait must end on its own deadline");
+        server.abort();
+
+        let error = result.expect_err("no response is a failed download");
+        assert!(error.contains("no response for"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn response_headers_that_arrive_in_time_pass_through() {
+        let value = await_response_headers(
+            async { Ok::<_, String>(7) },
+            std::time::Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(value, Ok(7));
+        let error = await_response_headers(
+            async { Err::<u8, _>("refused") },
+            std::time::Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(error, Err("Failed to start download: refused".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_complete_download_is_written_and_reports_progress() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("Ceiling-99.0.0-Setup.exe");
+        let (tx, rx) = watch::channel(UpdateState::Available);
+        let body = futures::stream::iter([
+            Ok::<_, String>(b"abcd".to_vec()),
+            Ok::<_, String>(b"efgh".to_vec()),
+        ]);
+
+        write_download_stream(body, 8, &path, &tx, std::time::Duration::from_secs(5))
+            .await
+            .expect("download");
+
+        assert_eq!(std::fs::read(&path).expect("read"), b"abcdefgh");
+        assert_eq!(*rx.borrow(), UpdateState::Downloading(1.0));
+    }
+
+    #[tokio::test]
+    async fn a_failed_chunk_ends_the_download_with_its_error() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let path = temp.path().join("Ceiling-99.0.0-Setup.exe");
+        let (tx, _rx) = watch::channel(UpdateState::Available);
+        let body =
+            futures::stream::iter([Ok(b"abcd".to_vec()), Err("connection reset".to_string())]);
+
+        let error = write_download_stream(body, 8, &path, &tx, std::time::Duration::from_secs(5))
+            .await
+            .expect_err("a broken stream is a failed download");
+        assert!(error.contains("connection reset"), "{error}");
     }
 
     #[cfg(target_os = "windows")]

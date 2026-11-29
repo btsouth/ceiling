@@ -22,6 +22,7 @@ mod surface_target;
 mod taskbar_widget;
 mod tray_bridge;
 mod tray_menu;
+mod update_schedule;
 mod usage_history;
 mod webview_recovery;
 mod window_positioner;
@@ -264,6 +265,9 @@ fn main() {
             floatbar::install(app.handle());
             taskbar_widget::install(app.handle());
             auto_refresh::install(app.handle().clone());
+            if !is_proof_mode {
+                update_schedule::install(app.handle().clone());
+            }
             commands::prewarm_local_scan_caches(app.handle().clone());
             if settings.powertoys_status_pipe_enabled {
                 powertoys::install(app.handle().clone());

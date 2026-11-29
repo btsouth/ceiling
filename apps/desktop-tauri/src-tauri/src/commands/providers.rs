@@ -458,26 +458,38 @@ async fn refresh_provider(
 
     let state = app.state::<Mutex<AppState>>();
     let (snapshot, capacity_events, notifications_armed) = if let Ok(mut guard) = state.lock() {
-        let mut snapshot = preserve_last_good_transient_failure(&mut guard, id, snapshot);
-        // Detect resets/lifts against the real response first, so the synthetic
-        // `unavailable` rows added next are never mistaken for a lifted window.
-        let capacity_events = guard.capacity_event_observer.observe(&snapshot);
-        let unavailable = guard.enforcement_tracker.annotate(&mut snapshot);
-        if !unavailable.is_empty() {
-            tracing::debug!(
-                provider = %snapshot.provider_id,
-                windows = ?unavailable,
-                "windows dropped out of a successful response; marked unavailable"
-            );
-        }
+        let mut snapshot = preserve_last_good_on_failure(&mut guard, id, snapshot);
+        // A kept reading is the old response shown again, not a new one, so it
+        // must not be observed as fresh evidence of a reset or a lifted window.
+        let capacity_events = if snapshot.is_retained_after_failure() {
+            Vec::new()
+        } else {
+            // Detect resets/lifts against the real response first, so the
+            // synthetic `unavailable` rows added next are never mistaken for a
+            // lifted window.
+            let capacity_events = guard.capacity_event_observer.observe(&snapshot);
+            let unavailable = guard.enforcement_tracker.annotate(&mut snapshot);
+            if !unavailable.is_empty() {
+                tracing::debug!(
+                    provider = %snapshot.provider_id,
+                    windows = ?unavailable,
+                    "windows dropped out of a successful response; marked unavailable"
+                );
+            }
+            capacity_events
+        };
         let notifications_armed = guard.notification_manager.notifications_are_armed();
         upsert_provider_cache(&mut guard.provider_cache, snapshot.clone());
         (snapshot, capacity_events, notifications_armed)
     } else {
         (snapshot, Vec::new(), false)
     };
-    crate::usage_history::record_snapshot(&snapshot);
     events::emit_provider_updated(&app, &snapshot);
+    if snapshot.is_retained_after_failure() {
+        // Nothing new was read: no history sample, no run tracking, no events.
+        return;
+    }
+    crate::usage_history::record_snapshot(&snapshot);
     let notification_settings = Settings::load();
 
     // The startup gate exists so re-establishing state at launch does not toast.
@@ -600,10 +612,32 @@ fn capacity_event_notification(
     }
 }
 
-pub(super) fn preserve_last_good_transient_failure(
+/// How long the last good reading may stand in for a provider that keeps
+/// failing. Past this the numbers say nothing about the present (every short
+/// window has rolled over), so the row falls back to the plain error.
+const LAST_GOOD_MAX_AGE_HOURS: i64 = 24;
+
+/// Keep the last good reading when a refresh fails.
+///
+/// One timeout, 429 or offline blip used to replace the cached row with an
+/// error placeholder: the numbers vanished from every surface and the float bar
+/// dropped the provider. The previous reading is kept instead, with
+/// `stale_error` carrying why the refresh failed, so surfaces can show the
+/// numbers as stale. The plain error is returned only when there is no usable
+/// earlier reading.
+pub(super) fn preserve_last_good_on_failure(
     guard: &mut AppState,
     id: ProviderId,
     snapshot: ProviderUsageSnapshot,
+) -> ProviderUsageSnapshot {
+    preserve_last_good_on_failure_at(guard, id, snapshot, chrono::Utc::now())
+}
+
+pub(super) fn preserve_last_good_on_failure_at(
+    guard: &mut AppState,
+    id: ProviderId,
+    snapshot: ProviderUsageSnapshot,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> ProviderUsageSnapshot {
     // Scoped to the account, not just the provider. Substituting another
     // account's reading here would report one seat's usage under the other's
@@ -616,12 +650,7 @@ pub(super) fn preserve_last_good_transient_failure(
         return snapshot;
     }
 
-    if id != ProviderId::Claude || !is_transient_claude_auth_error(snapshot.error.as_deref()) {
-        guard.transient_provider_failure_counts.remove(&key);
-        return snapshot;
-    }
-
-    let Some(previous) = guard
+    let Some(mut previous) = guard
         .provider_cache
         .iter()
         .find(|cached| {
@@ -634,21 +663,47 @@ pub(super) fn preserve_last_good_transient_failure(
         return snapshot;
     };
 
-    let count = guard
-        .transient_provider_failure_counts
-        .entry(key)
-        .or_insert(0);
-    if *count == 0 {
-        *count = 1;
-        tracing::warn!(
-            provider = id.cli_name(),
-            "preserving last good provider snapshot after transient auth failure"
-        );
-        previous
-    } else {
+    // Claude Code rotates its token while Ceiling polls, so one auth failure is
+    // usually followed by a clean read. The first one is ridden out without
+    // marking the row at all.
+    if id == ProviderId::Claude && is_transient_claude_auth_error(snapshot.error.as_deref()) {
+        let count = guard
+            .transient_provider_failure_counts
+            .entry(key)
+            .or_insert(0);
+        let first = *count == 0;
         *count = count.saturating_add(1);
-        snapshot
+        if first && previous.stale_error.is_none() {
+            tracing::warn!(
+                provider = id.cli_name(),
+                "preserving last good provider snapshot after transient auth failure"
+            );
+            return previous;
+        }
     }
+
+    if !last_good_is_recent_enough(&previous, now) {
+        return snapshot;
+    }
+
+    previous.stale_error = snapshot.error;
+    previous.fetch_duration_ms = snapshot.fetch_duration_ms;
+    // The account's label and tint are settings, not part of the reading.
+    previous.account_label = snapshot.account_label;
+    previous.account_tint = snapshot.account_tint;
+    previous
+}
+
+fn last_good_is_recent_enough(
+    previous: &ProviderUsageSnapshot,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    chrono::DateTime::parse_from_rfc3339(&previous.updated_at)
+        .map(|updated| {
+            now.signed_duration_since(updated.with_timezone(&chrono::Utc))
+                <= chrono::Duration::hours(LAST_GOOD_MAX_AGE_HOURS)
+        })
+        .unwrap_or(false)
 }
 
 fn is_transient_claude_auth_error(error: Option<&str>) -> bool {
@@ -714,7 +769,7 @@ fn finish_provider_refresh(state: &tauri::State<'_, Mutex<AppState>>) -> Result<
     Ok(guard
         .provider_cache
         .iter()
-        .filter(|s| s.error.is_some())
+        .filter(|s| s.error.is_some() || s.stale_error.is_some())
         .count())
 }
 
@@ -1054,7 +1109,10 @@ fn notify_usage_thresholds(
     let cli_map = codexbar::core::cli_name_map();
     if let Ok(mut guard) = state.lock() {
         for snapshot in cached {
+            // A kept reading after a failed refresh is old data: alerting on
+            // it again would repeat a warning the provider did not just send.
             if snapshot.error.is_none()
+                && snapshot.stale_error.is_none()
                 && let Some(&provider) = cli_map.get(snapshot.provider_id.as_str())
             {
                 let (alerts, _session_percent) =

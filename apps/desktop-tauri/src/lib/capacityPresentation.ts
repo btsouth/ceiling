@@ -542,12 +542,16 @@ export function providerGlanceStatus(
  * Strip/flyout freshness from the provider timestamp and error only:
  * error > stale > live. Inactive/lifted windows are surfaced as their own
  * `inactiveRateWindows` rows, never as provider-level freshness (SOU-152).
+ *
+ * A reading kept after a failed refresh (`staleError`) is stale at once,
+ * however recent: the numbers are the last known ones, not current.
  */
 export function capacityFreshness(
   provider: ProviderUsageSnapshot,
   nowMs = Date.now(),
 ): CapacityFreshness {
   if (provider.error) return "error";
+  if (provider.staleError) return "stale";
   const updated = Date.parse(provider.updatedAt);
   if (Number.isFinite(updated) && nowMs - updated > STALE_AFTER_MS) {
     return "stale";

@@ -304,12 +304,21 @@ pub fn reanchor_tray_panel(app: tauri::AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 pub fn quit_app(app: tauri::AppHandle) {
+    quit_application(&app);
+}
+
+/// Quit Ceiling. Every quit route (the tray menu and the `quit_app` command)
+/// goes through here so "install updates on quit" behaves the same on each.
+pub(crate) fn quit_application(app: &tauri::AppHandle) {
     let settings = Settings::load();
     if settings.install_updates_on_quit
         && let Some(state) = app.try_state::<std::sync::Mutex<crate::state::AppState>>()
-        && let Err(error) = super::updater::apply_ready_update(&app, &state)
     {
-        tracing::debug!("install-on-quit skipped: {error}");
+        match super::updater::install_ready_update_on_quit(&state) {
+            Ok(true) => tracing::info!("installing the staged update on quit"),
+            Ok(false) => {}
+            Err(error) => tracing::warn!("install-on-quit failed: {error}"),
+        }
     }
     app.exit(0);
 }

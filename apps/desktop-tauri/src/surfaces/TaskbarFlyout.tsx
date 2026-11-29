@@ -12,9 +12,11 @@ import type { LocaleKey } from "../i18n/keys";
 import {
   allMeasuredWindows,
   bankedResetCredits,
+  capacityFreshness,
   type ConstrainingWindow,
   type NamedWindowState,
 } from "../lib/capacityPresentation";
+import { formatRelativeUpdated } from "../lib/relativeTime";
 import { formatResetCountdown } from "../lib/resetCountdown";
 import {
   dismissTrayPanel,
@@ -217,9 +219,21 @@ function ProviderRow({ provider, showAccount, hideEmail, onStrip, showAsUsed, no
     0,
     flyoutCandidateCount(provider) - windows.length,
   );
+  // An old reading, or one kept after a failed refresh, must not look live:
+  // the row dims and says how old the numbers are.
+  const stale = capacityFreshness(provider, now) === "stale";
+  const updatedMs = Date.parse(provider.updatedAt);
+  const staleNote = !stale
+    ? null
+    : [
+        provider.staleError ? t("ProviderLastFetchFailed") : null,
+        Number.isFinite(updatedMs) ? formatRelativeUpdated(updatedMs, t, now) : null,
+      ]
+        .filter(Boolean)
+        .join(" · ");
   return (
     <div
-      className={`taskbar-flyout__provider${onStrip ? " taskbar-flyout__provider--on-strip" : ""}`}
+      className={`taskbar-flyout__provider${onStrip ? " taskbar-flyout__provider--on-strip" : ""}${stale ? " taskbar-flyout__provider--stale" : ""}`}
       style={{ "--provider-brand": icon.brandColor } as CSSProperties}
     >
       <ProviderIcon providerId={provider.providerId} size={27} className="taskbar-flyout__provider-icon" />
@@ -239,6 +253,14 @@ function ProviderRow({ provider, showAccount, hideEmail, onStrip, showAsUsed, no
               )}
             </span>
           )}
+          {stale && (
+            <span
+              className="taskbar-flyout__stale-chip"
+              title={provider.staleError ?? undefined}
+            >
+              {t("FreshnessStale")}
+            </span>
+          )}
           {onStrip && (
             <span className="taskbar-flyout__on-strip">{t("TaskbarFlyoutOnStrip")}</span>
           )}
@@ -246,6 +268,11 @@ function ProviderRow({ provider, showAccount, hideEmail, onStrip, showAsUsed, no
         {accountName && (
           <div className="taskbar-flyout__provider-account" title={accountName}>
             {accountName}
+          </div>
+        )}
+        {staleNote && (
+          <div className="taskbar-flyout__provider-status" title={provider.staleError ?? undefined}>
+            {staleNote}
           </div>
         )}
         {provider.providerId === "deepseekharness" && !provider.error && (

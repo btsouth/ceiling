@@ -244,9 +244,18 @@ export default function PlanStatusCard({
       meterSummary.push(`${row.title} ${row.window.resetDescription ?? t("DshNotReported")}`);
     }
   }
+  // A reading kept after a failed refresh keeps its numbers; the reason the
+  // refresh failed rides along on the stale chip and in the label.
+  const staleReason = provider.error ? null : (provider.staleError ?? null);
   const accessibleLabel = provider.error
     ? `${provider.displayName}: ${provider.error}`
-    : [provider.displayName, ...meterSummary].join("; ");
+    : [
+        provider.displayName,
+        ...meterSummary,
+        ...(freshness === "stale"
+          ? [staleReason ? `${t("FreshnessStale")}: ${staleReason}` : t("FreshnessStale")]
+          : []),
+      ].join("; ");
 
   const className = [
     "plan-status-card",
@@ -297,6 +306,7 @@ export default function PlanStatusCard({
               {freshness === "stale" && (
                 <span
                   className={`plan-status-card__chip plan-status-card__chip--${freshness}`}
+                  title={staleReason ?? undefined}
                 >
                   {t("FreshnessStale")}
                 </span>
