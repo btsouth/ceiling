@@ -198,7 +198,11 @@ pub fn get_provider_detail(
                 detail.cost = snapshot.cost.clone();
                 detail.pace = snapshot.pace.clone();
             }
-            detail.last_error = snapshot.error.clone();
+            // A kept reading still reports why its latest refresh failed.
+            detail.last_error = snapshot
+                .error
+                .clone()
+                .or_else(|| snapshot.stale_error.clone());
             detail.has_snapshot = true;
         }
     }

@@ -1612,6 +1612,27 @@ body:has(.taskbar-flyout-frame) #root {
   opacity: 0.72;
 }
 
+/* Stale: the numbers are the last known ones (an old reading, or one kept
+   after a failed refresh). Dim the metrics and label the row, per the state
+   chip rules in docs/CEILING_UI.md. */
+.taskbar-flyout__provider--stale .taskbar-flyout__meters {
+  opacity: 0.6;
+}
+
+.taskbar-flyout__stale-chip {
+  flex-shrink: 0;
+  padding: 0 5px;
+  border: 1px solid color-mix(in srgb, var(--state-stale) 34%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--state-stale) 14%, transparent);
+  color: var(--state-stale);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  line-height: 1.35;
+  text-transform: uppercase;
+}
+
 .taskbar-flyout__meters {
   display: grid;
   gap: 7px;

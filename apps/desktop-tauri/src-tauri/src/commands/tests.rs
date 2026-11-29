@@ -1273,7 +1273,7 @@ fn a_transient_failure_never_substitutes_another_accounts_reading() {
         .provider_cache
         .push(claude_account_snapshot("acct-personal", 42.0));
 
-    let preserved = super::providers::preserve_last_good_transient_failure(
+    let preserved = super::providers::preserve_last_good_on_failure(
         &mut state,
         ProviderId::Claude,
         claude_account_error("acct-work"),
@@ -1296,12 +1296,12 @@ fn each_account_gets_its_own_transient_failure_grace() {
         .provider_cache
         .push(claude_account_snapshot("acct-work", 77.0));
 
-    let personal = super::providers::preserve_last_good_transient_failure(
+    let personal = super::providers::preserve_last_good_on_failure(
         &mut state,
         ProviderId::Claude,
         claude_account_error("acct-personal"),
     );
-    let work = super::providers::preserve_last_good_transient_failure(
+    let work = super::providers::preserve_last_good_on_failure(
         &mut state,
         ProviderId::Claude,
         claude_account_error("acct-work"),
@@ -1338,18 +1338,16 @@ fn claude_transient_auth_failure_preserves_first_last_good_snapshot() {
     let mut state = crate::state::AppState::new();
     state.provider_cache.push(good.clone());
 
-    let preserved = super::providers::preserve_last_good_transient_failure(
-        &mut state,
-        ProviderId::Claude,
-        error,
-    );
+    let preserved =
+        super::providers::preserve_last_good_on_failure(&mut state, ProviderId::Claude, error);
 
     assert_eq!(preserved.error, None);
+    assert_eq!(preserved.stale_error, None, "the first one is ridden out");
     assert_eq!(preserved.primary.used_percent, 42.0);
 }
 
 #[test]
-fn claude_repeated_auth_failure_surfaces_error() {
+fn claude_repeated_auth_failure_keeps_the_reading_and_reports_the_failure() {
     let metadata = instantiate_provider(ProviderId::Claude).metadata().clone();
     let result = ProviderFetchResult {
         usage: codexbar::core::UsageSnapshot::new(codexbar::core::RateWindow::new(42.0)),
@@ -1367,18 +1365,186 @@ fn claude_repeated_auth_failure_surfaces_error() {
     let mut state = crate::state::AppState::new();
     state.provider_cache.push(good);
 
-    let _ = super::providers::preserve_last_good_transient_failure(
+    let _ = super::providers::preserve_last_good_on_failure(
         &mut state,
         ProviderId::Claude,
         first_error,
     );
-    let surfaced = super::providers::preserve_last_good_transient_failure(
+    let surfaced = super::providers::preserve_last_good_on_failure(
         &mut state,
         ProviderId::Claude,
         second_error,
     );
 
+    assert_eq!(surfaced.error, None, "the numbers stay on screen");
+    assert!(surfaced.is_retained_after_failure());
+    assert!(
+        surfaced
+            .stale_error
+            .as_deref()
+            .is_some_and(|error| !error.is_empty()),
+        "the failure is reported next to them"
+    );
+    assert_eq!(surfaced.primary.used_percent, 42.0);
+}
+
+fn codex_snapshot(used: f64) -> ProviderUsageSnapshot {
+    let metadata = instantiate_provider(ProviderId::Codex).metadata().clone();
+    let result = ProviderFetchResult {
+        usage: codexbar::core::UsageSnapshot::new(codexbar::core::RateWindow::new(used)),
+        cost: None,
+        wayfinder_usage: None,
+        source_label: "OAuth".to_string(),
+    };
+    ProviderUsageSnapshot::from_fetch_result(ProviderId::Codex, &metadata, &result)
+}
+
+fn codex_error(message: &str) -> ProviderUsageSnapshot {
+    let metadata = instantiate_provider(ProviderId::Codex).metadata().clone();
+    ProviderUsageSnapshot::from_error(ProviderId::Codex, &metadata, message.to_string())
+}
+
+/// One timeout used to replace the cached row with a 0% placeholder, which
+/// blanked the provider on every surface.
+#[test]
+fn a_failed_fetch_keeps_the_last_good_reading_and_marks_it_stale() {
+    let good = codex_snapshot(63.0);
+    let good_updated_at = good.updated_at.clone();
+    let mut state = crate::state::AppState::new();
+    state.provider_cache.push(good);
+
+    let mut failed = codex_error("Timeout");
+    failed.fetch_duration_ms = Some(35_000);
+    let kept =
+        super::providers::preserve_last_good_on_failure(&mut state, ProviderId::Codex, failed);
+
+    assert_eq!(kept.error, None);
+    assert_eq!(kept.stale_error.as_deref(), Some("Timeout"));
+    assert!(kept.is_retained_after_failure());
+    assert_eq!(kept.primary.used_percent, 63.0);
+    assert_eq!(
+        kept.updated_at, good_updated_at,
+        "the timestamp stays the reading's own, so its age is honest"
+    );
+    assert_eq!(kept.fetch_duration_ms, Some(35_000));
+}
+
+/// The kept row is itself cached, so a second failure must keep the same
+/// reading and carry the newer failure reason.
+#[test]
+fn repeated_failures_keep_the_reading_and_the_latest_reason() {
+    let mut state = crate::state::AppState::new();
+    state.provider_cache.push(codex_snapshot(63.0));
+
+    let first = super::providers::preserve_last_good_on_failure(
+        &mut state,
+        ProviderId::Codex,
+        codex_error("Timeout"),
+    );
+    super::providers::upsert_provider_cache(&mut state.provider_cache, first);
+    // The cache now holds the kept row, not the original reading.
+    assert_eq!(state.provider_cache.len(), 1);
+    assert_eq!(
+        state.provider_cache[0].stale_error.as_deref(),
+        Some("Timeout")
+    );
+    let second = super::providers::preserve_last_good_on_failure(
+        &mut state,
+        ProviderId::Codex,
+        codex_error("HTTP 429"),
+    );
+
+    assert_eq!(second.error, None);
+    assert_eq!(second.primary.used_percent, 63.0);
+    assert!(
+        second
+            .stale_error
+            .as_deref()
+            .is_some_and(|error| error.contains("429")),
+        "{:?}",
+        second.stale_error
+    );
+}
+
+#[test]
+fn a_failure_with_no_earlier_reading_is_the_plain_error() {
+    let mut state = crate::state::AppState::new();
+
+    let surfaced = super::providers::preserve_last_good_on_failure(
+        &mut state,
+        ProviderId::Codex,
+        codex_error("Timeout"),
+    );
+
     assert!(surfaced.error.is_some());
+    assert_eq!(surfaced.stale_error, None);
+    assert!(!surfaced.is_retained_after_failure());
+}
+
+/// A row that only ever failed has no numbers worth keeping.
+#[test]
+fn an_earlier_error_row_is_not_kept_as_a_reading() {
+    let mut state = crate::state::AppState::new();
+    state.provider_cache.push(codex_error("Not signed in"));
+
+    let surfaced = super::providers::preserve_last_good_on_failure(
+        &mut state,
+        ProviderId::Codex,
+        codex_error("Timeout"),
+    );
+
+    assert!(surfaced.error.is_some());
+    assert_eq!(surfaced.stale_error, None);
+}
+
+/// After a day the old numbers describe windows that have since reset.
+#[test]
+fn a_reading_older_than_a_day_gives_way_to_the_error() {
+    let good = codex_snapshot(63.0);
+    let read_at = chrono::DateTime::parse_from_rfc3339(&good.updated_at)
+        .expect("timestamp")
+        .with_timezone(&chrono::Utc);
+    let mut state = crate::state::AppState::new();
+    state.provider_cache.push(good);
+
+    let within = super::providers::preserve_last_good_on_failure_at(
+        &mut state,
+        ProviderId::Codex,
+        codex_error("Timeout"),
+        read_at + chrono::Duration::hours(23),
+    );
+    assert!(within.is_retained_after_failure());
+
+    let beyond = super::providers::preserve_last_good_on_failure_at(
+        &mut state,
+        ProviderId::Codex,
+        codex_error("Timeout"),
+        read_at + chrono::Duration::hours(25),
+    );
+    assert!(beyond.error.is_some());
+    assert_eq!(beyond.stale_error, None);
+}
+
+#[test]
+fn a_good_fetch_replaces_a_kept_reading_and_clears_the_marker() {
+    let mut state = crate::state::AppState::new();
+    state.provider_cache.push(codex_snapshot(63.0));
+    let kept = super::providers::preserve_last_good_on_failure(
+        &mut state,
+        ProviderId::Codex,
+        codex_error("Timeout"),
+    );
+    super::providers::upsert_provider_cache(&mut state.provider_cache, kept);
+
+    let fresh = super::providers::preserve_last_good_on_failure(
+        &mut state,
+        ProviderId::Codex,
+        codex_snapshot(70.0),
+    );
+
+    assert_eq!(fresh.error, None);
+    assert_eq!(fresh.stale_error, None);
+    assert_eq!(fresh.primary.used_percent, 70.0);
 }
 
 #[test]

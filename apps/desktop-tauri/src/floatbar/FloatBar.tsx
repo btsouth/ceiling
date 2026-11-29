@@ -228,6 +228,9 @@ function ProviderPill({
     hero.label,
     boostTitle ? `promo ${boostTitle}` : null,
     stateChip,
+    // Why the pill is stale: the latest refresh failed and these are the last
+    // known numbers.
+    provider.error ? null : (provider.staleError ?? null),
     hero.namedState ? null : resetText,
   ]
     .filter(Boolean)

@@ -598,6 +598,17 @@ describe("capacityPresentation", () => {
     expect(capacityFreshness(provider())).toBe("live");
   });
 
+  it("treats a reading kept after a failed refresh as stale at once", () => {
+    // Fresh timestamp, but the latest refresh failed: the numbers are the last
+    // known ones, so they must not read as live.
+    expect(capacityFreshness(provider({ staleError: "Timeout" }))).toBe("stale");
+    // No reading at all outranks a kept one.
+    expect(
+      capacityFreshness(provider({ error: "fail", staleError: "Timeout" })),
+    ).toBe("error");
+    expect(capacityFreshness(provider({ staleError: null }))).toBe("live");
+  });
+
   it("keeps live freshness when only some windows are inactive (SOU-152)", () => {
     // Inactive windows are surfaced as their own rows, never as a
     // provider-level "lifted" freshness state.

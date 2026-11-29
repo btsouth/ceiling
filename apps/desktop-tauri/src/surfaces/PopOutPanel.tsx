@@ -30,7 +30,10 @@ import {
 import UpdateBanner from "../components/UpdateBanner";
 import DetectedAccountsCard from "../components/DetectedAccountsCard";
 import { orderProviderSnapshots } from "../lib/providerOrder";
-import { formatRelativeUpdated } from "../lib/relativeTime";
+import {
+  dashboardFreshness,
+  formatDashboardFreshness,
+} from "../lib/dashboardFreshness";
 import { Dropdown } from "../components/Dropdown";
 
 type DashboardSection = "overview" | "activity" | "accounts" | "charts";
@@ -142,15 +145,7 @@ export default function PopOutPanel({
     const id = window.setInterval(() => setNowMs(Date.now()), 30_000);
     return () => window.clearInterval(id);
   }, []);
-  const latestUpdatedMs = useMemo(() => {
-    let latest: number | null = null;
-    for (const p of sorted) {
-      if (!p.updatedAt) continue;
-      const ms = Date.parse(p.updatedAt);
-      if (!Number.isNaN(ms) && (latest === null || ms > latest)) latest = ms;
-    }
-    return latest;
-  }, [sorted]);
+  const freshness = useMemo(() => dashboardFreshness(sorted), [sorted]);
 
   // Scale the dashboard via the webview's native zoom (like a browser's Ctrl-+):
   // it reflows content at the real window width, so the side-by-side cards keep
@@ -463,7 +458,7 @@ export default function PopOutPanel({
               />
               {isRefreshing
                 ? t("SummaryRefreshing")
-                : formatRelativeUpdated(latestUpdatedMs, t, nowMs)}
+                : formatDashboardFreshness(freshness, t, nowMs)}
             </span>
             <span>All times local</span>
           </footer>

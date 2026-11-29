@@ -59,6 +59,10 @@ vi.mock("../hooks/useLocale", () => ({
         TaskbarFlyoutMoreProviders: "+{} more in Ceiling",
         TaskbarFlyoutOpenCeiling: "Open Ceiling",
         TaskbarFlyoutAriaLabel: "Ceiling usage at a glance",
+        FreshnessStale: "Stale",
+        ProviderLastFetchFailed: "last fetch failed",
+        UpdatedJustNow: "Updated just now",
+        UpdatedMinutesAgo: "{} minutes ago",
       };
       return english[key] ?? key;
     },
@@ -610,6 +614,56 @@ describe("TaskbarFlyout", () => {
     expect(screen.getByText("Unavailable")).toBeInTheDocument();
     expect(screen.queryByText("99%")).not.toBeInTheDocument();
     expect(screen.getByText(/^Next reset in 1h/)).toBeInTheDocument();
+    await waitFor(() => expect(windowMocks.setSize).toHaveBeenCalled());
+  });
+
+  it("keeps the last reading and marks it stale when the latest refresh failed", async () => {
+    const codex = provider("codex", "Codex", 41, 6 * 24 * 60, "Weekly");
+    codex.staleError = "network timeout";
+    codex.updatedAt = new Date(Date.now() - 4 * 60_000).toISOString();
+    providerState.providers = [
+      codex,
+      provider("claude", "Claude", 25, 212, "Session (5h)"),
+    ];
+
+    const { container } = render(<TaskbarFlyout state={state} />);
+
+    // The numbers stay; the row is not replaced by "Unavailable".
+    expect(screen.getByText("41%")).toBeInTheDocument();
+    expect(screen.queryByText("Unavailable")).not.toBeInTheDocument();
+    const staleRows = container.querySelectorAll(".taskbar-flyout__provider--stale");
+    expect(staleRows).toHaveLength(1);
+    expect(staleRows[0]).toHaveTextContent("Codex");
+    expect(staleRows[0]).toHaveTextContent("Stale");
+    expect(staleRows[0]).toHaveTextContent("last fetch failed · 4 minutes ago");
+    expect(screen.getByText("Stale")).toHaveAttribute("title", "network timeout");
+    await waitFor(() => expect(windowMocks.setSize).toHaveBeenCalled());
+  });
+
+  it("marks an old reading stale and says how old it is", async () => {
+    const claude = provider("claude", "Claude", 25, 212, "Session (5h)");
+    claude.updatedAt = new Date(Date.now() - 25 * 60_000).toISOString();
+    providerState.providers = [
+      provider("codex", "Codex", 41, 6 * 24 * 60, "Weekly"),
+      claude,
+    ];
+
+    const { container } = render(<TaskbarFlyout state={state} />);
+
+    const staleRows = container.querySelectorAll(".taskbar-flyout__provider--stale");
+    expect(staleRows).toHaveLength(1);
+    expect(staleRows[0]).toHaveTextContent("Claude");
+    expect(staleRows[0]).toHaveTextContent("25 minutes ago");
+    // An old reading is not a failed one.
+    expect(staleRows[0]).not.toHaveTextContent("last fetch failed");
+    await waitFor(() => expect(windowMocks.setSize).toHaveBeenCalled());
+  });
+
+  it("shows no stale marker on live readings", async () => {
+    const { container } = render(<TaskbarFlyout state={state} />);
+
+    expect(container.querySelector(".taskbar-flyout__provider--stale")).toBeNull();
+    expect(screen.queryByText("Stale")).not.toBeInTheDocument();
     await waitFor(() => expect(windowMocks.setSize).toHaveBeenCalled());
   });
 

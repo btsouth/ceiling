@@ -114,6 +114,37 @@ describe("PlanStatusCard", () => {
     ).toBeInTheDocument();
   });
 
+  it("keeps the numbers and marks the card stale when the latest refresh failed", () => {
+    const { container } = render(
+      <PlanStatusCard
+        provider={provider({ staleError: "Timeout" })}
+        resetTimeRelative
+        showAsUsed
+        onSelect={vi.fn()}
+      />,
+    );
+
+    // The last good reading stays on the card instead of an error message.
+    expect(
+      screen.getByRole("button", {
+        name: "Cursor; Monthly: 62% used; Auto: 90% used; Stale: Timeout",
+      }),
+    ).toBeInTheDocument();
+    expect(container.querySelector(".plan-status-card__error")).toBeNull();
+    expect(container.querySelector(".plan-status-card--stale")).not.toBeNull();
+    const chip = screen.getByText("Stale");
+    expect(chip).toHaveAttribute("title", "Timeout");
+  });
+
+  it("does not mark a live card stale", () => {
+    const { container } = render(
+      <PlanStatusCard provider={provider()} resetTimeRelative showAsUsed />,
+    );
+
+    expect(container.querySelector(".plan-status-card--stale")).toBeNull();
+    expect(screen.queryByText("Stale")).not.toBeInTheDocument();
+  });
+
   it("includes unavailable windows in the card button name", () => {
     render(
       <PlanStatusCard

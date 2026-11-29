@@ -457,7 +457,7 @@ pub fn update_tray_icon_and_tooltip(
         .copied()
         .filter(|s| s.error.is_none())
         .collect();
-    let all_error = ok_snapshots.is_empty() && !ordered_snapshots.is_empty();
+    let all_error = every_provider_failed(&ordered_snapshots);
 
     // One branded tray icon represents Ceiling as a whole. Its severity color
     // follows the most constrained healthy provider; legacy icon-selection
@@ -484,12 +484,62 @@ pub fn update_tray_icon_and_tooltip(
     // ── Tooltip ───────────────────────────────────────────────────────────
     // Use the same dashboard-ordered set as the icon so the tooltip lists
     // providers in the window's order and never omits one to a tail clip.
-    let tooltip = build_tooltip(
-        &ordered_snapshots,
+    let tooltip = build_tooltip_for_settings(&ordered_snapshots, &settings);
+    let _ = tray.set_tooltip(Some(tooltip));
+}
+
+/// True when the latest refresh failed for every provider on screen.
+///
+/// A provider that still shows an earlier reading counts as failed here: the
+/// icon's error style means "nothing could be refreshed", and keeping the last
+/// numbers on the other surfaces must not hide that.
+fn every_provider_failed(snapshots: &[&crate::commands::ProviderUsageSnapshot]) -> bool {
+    !snapshots.is_empty()
+        && snapshots
+            .iter()
+            .all(|s| s.error.is_some() || s.stale_error.is_some())
+}
+
+/// One tooltip line per provider: the account the strip tile shows.
+///
+/// Every cached row used to get a line, so two accounts of one provider read
+/// as two identical-looking lines.
+fn tooltip_snapshots<'a>(
+    snapshots: &[&'a crate::commands::ProviderUsageSnapshot],
+    settings: &Settings,
+) -> Vec<&'a crate::commands::ProviderUsageSnapshot> {
+    let mut seen = std::collections::HashSet::new();
+    snapshots
+        .iter()
+        .filter(|snapshot| seen.insert(snapshot.provider_id.as_str()))
+        .filter_map(|first| {
+            crate::taskbar_widget::select_strip_snapshot(
+                snapshots.iter().copied(),
+                &first.provider_id,
+                settings.taskbar_account_for(&first.provider_id),
+                tooltip_metric_preference(settings, &first.provider_id),
+            )
+        })
+        .collect()
+}
+
+fn tooltip_metric_preference(settings: &Settings, provider_id: &str) -> MetricPreference {
+    ProviderId::from_cli_name(provider_id)
+        .map(|id| settings.get_provider_metric(id))
+        .unwrap_or_default()
+}
+
+fn build_tooltip_for_settings(
+    snapshots: &[&crate::commands::ProviderUsageSnapshot],
+    settings: &Settings,
+) -> String {
+    let per_provider = tooltip_snapshots(snapshots, settings);
+    build_tooltip_with(
+        &per_provider,
         settings.ui_language,
         settings.show_as_used,
-    );
-    let _ = tray.set_tooltip(Some(tooltip));
+        &|provider_id| tooltip_metric_preference(settings, provider_id),
+    )
 }
 
 fn status_labels_for_settings(
@@ -835,6 +885,18 @@ fn max_metric_percent<const N: usize>(values: [Option<f64>; N]) -> Option<f64> {
         .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
 }
 
+/// [`build_tooltip_with`] with every provider on its automatic Glance metric.
+#[cfg(test)]
+fn build_tooltip(
+    snapshots: &[&crate::commands::ProviderUsageSnapshot],
+    lang: codexbar::settings::Language,
+    show_as_used: bool,
+) -> String {
+    build_tooltip_with(snapshots, lang, show_as_used, &|_| {
+        MetricPreference::Automatic
+    })
+}
+
 /// Build a compact multi-line tooltip string from provider snapshots.
 ///
 /// The hard constraint: Windows Shell only reliably *displays* 63 characters
@@ -850,10 +912,11 @@ fn max_metric_percent<const N: usize>(values: [Option<f64>; N]) -> Option<f64> {
 /// tooltip reads the same top-to-bottom as the window. The configured
 /// used/remaining mode is included explicitly so the percentage is never
 /// ambiguous on hover.
-fn build_tooltip(
+fn build_tooltip_with(
     snapshots: &[&crate::commands::ProviderUsageSnapshot],
     lang: codexbar::settings::Language,
     show_as_used: bool,
+    metric_preference: &dyn Fn(&str) -> MetricPreference,
 ) -> String {
     use codexbar::locale::{LocaleKey, get_text};
 
@@ -862,6 +925,7 @@ fn build_tooltip(
     }
 
     let error_label = get_text(lang, LocaleKey::TrayStatusRowError);
+    let stale_label = get_text(lang, LocaleKey::TrayStatusStale);
     let percent_suffix = get_text(
         lang,
         if show_as_used {
@@ -889,15 +953,20 @@ fn build_tooltip(
                 _ => format!("{name} {headline}"),
             };
         }
-        let percent = display_metric_percent(s.primary.used_percent, show_as_used);
-        let label = s
-            .primary_label
-            .as_deref()
+        // The window the strip tile shows, not always `primary`: with weekly
+        // maxed and a fresh 5-hour session the tooltip used to say "Session ·
+        // 0% used" while the strip said Weekly 100%.
+        let readout =
+            crate::taskbar_widget::glance_readout(s, metric_preference(s.provider_id.as_str()));
+        let window = readout.window;
+        let percent = display_metric_percent(window.used_percent, show_as_used);
+        let label = readout
+            .label
             .map(str::trim)
             .filter(|label| !label.is_empty())
             .map(|label| truncate_tooltip_text(label, 12))
             .or_else(|| {
-                s.primary.window_minutes.map(|minutes| {
+                window.window_minutes.map(|minutes| {
                     if minutes >= 60 && minutes % 60 == 0 {
                         format!("{}h", minutes / 60)
                     } else {
@@ -915,17 +984,41 @@ fn build_tooltip(
         let compact_label = compact_tooltip_window_label(
             s.provider_id.as_str(),
             Some(label.as_str()),
-            s.primary.window_minutes,
+            window.window_minutes,
         );
+        // A placeholder window has no reading. Printing its percent would show
+        // a real-looking 0% or 100% for a window that is not being measured.
+        if let Some(state) = readout.named_state {
+            let (full, compact) = match state {
+                "unavailable" => (
+                    LocaleKey::WindowUnavailable,
+                    LocaleKey::StripStateUnavailable,
+                ),
+                _ => (
+                    LocaleKey::NotCurrentlyEnforced,
+                    LocaleKey::StripStateNotEnforced,
+                ),
+            };
+            return match detail {
+                0 | 1 => format!("{name} · {label} · {}", get_text(lang, full)),
+                _ => format!("{name} {compact_label} {}", get_text(lang, compact)),
+            };
+        }
+        // A reading kept after a failed refresh is not current: say so where
+        // there is room, and mark the number as approximate where there is not.
+        let stale = s.stale_error.is_some();
+        let approx = if stale { "~" } else { "" };
         let mut line = match detail {
             0 | 1 => format!("{name} · {label} · {percent:.0}% {percent_suffix}"),
-            2 => format!("{name} {compact_label} {percent:.0}% {percent_suffix}"),
-            _ => format!("{name} {compact_label} {percent:.0}%"),
+            2 => format!("{name} {compact_label} {approx}{percent:.0}% {percent_suffix}"),
+            _ => format!("{name} {compact_label} {approx}{percent:.0}%"),
         };
-        if detail == 0
+        if stale && detail <= 1 {
+            line.push_str(&stale_label);
+        } else if detail == 0
             && let Some(reset) = tooltip_short_reset(
-                s.primary.resets_at.as_deref(),
-                s.primary.reset_description.as_deref(),
+                window.resets_at.as_deref(),
+                window.reset_description.as_deref(),
             )
         {
             line.push_str(" · ");
@@ -1405,6 +1498,7 @@ mod tests {
             account_tint: None,
             fetch_duration_ms: None,
             wayfinder_usage: None,
+            stale_error: None,
         }
     }
 
@@ -1692,6 +1786,148 @@ mod tests {
             "{tooltip}"
         );
         assert!(!tooltip.contains("13%"), "{tooltip}");
+    }
+
+    /// Claude with weekly maxed and a fresh 5-hour session. The strip shows
+    /// Weekly 100%, and the tooltip used to say "Session · 0% used".
+    #[test]
+    fn tooltip_reads_the_window_the_strip_shows() {
+        let mut claude = fake_snapshot_with("claude", "Claude", 0.0, Some(100.0), None, None);
+        claude.primary_label = Some("Session (5h)".to_string());
+        claude.secondary_label = Some("Weekly".to_string());
+
+        let tooltip = build_tooltip(&[&claude], codexbar::settings::Language::English, true);
+
+        assert_eq!(tooltip, "Claude · Weekly · 100% used");
+    }
+
+    /// A pinned Glance metric wins, exactly as it does on the strip.
+    #[test]
+    fn tooltip_follows_a_pinned_glance_metric() {
+        let mut claude = fake_snapshot_with("claude", "Claude", 12.0, Some(100.0), None, None);
+        claude.primary_label = Some("Session (5h)".to_string());
+        claude.secondary_label = Some("Weekly".to_string());
+
+        let tooltip = build_tooltip_with(
+            &[&claude],
+            codexbar::settings::Language::English,
+            true,
+            &|_| MetricPreference::Session,
+        );
+
+        assert_eq!(tooltip, "Claude · Session (5h) · 12% used");
+    }
+
+    /// A placeholder primary is 0% on paper. The tooltip must name the state
+    /// instead of printing a real-looking 0% used or 100% left.
+    #[test]
+    fn tooltip_names_a_placeholder_window_instead_of_a_percent() {
+        let mut claude = fake_snapshot("claude", "Claude", 0.0);
+        claude.primary_label = Some("Session (5h)".to_string());
+        claude
+            .inactive_rate_windows
+            .push(crate::commands::InactiveRateWindowSnapshot {
+                id: "claude-session".to_string(),
+                title: "Session".to_string(),
+                description: String::new(),
+                state: "unavailable".to_string(),
+            });
+
+        for show_as_used in [true, false] {
+            let tooltip = build_tooltip(
+                &[&claude],
+                codexbar::settings::Language::English,
+                show_as_used,
+            );
+            assert_eq!(tooltip, "Claude · Session (5h) · Unavailable");
+            assert!(!tooltip.contains('%'), "{tooltip}");
+        }
+    }
+
+    #[test]
+    fn tooltip_marks_a_reading_kept_after_a_failed_refresh() {
+        let mut claude = fake_snapshot("claude", "Claude", 13.0);
+        claude.primary.resets_at =
+            Some((chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339());
+        claude.stale_error = Some("Timeout".to_string());
+
+        let tooltip = build_tooltip(&[&claude], codexbar::settings::Language::English, true);
+
+        assert_eq!(tooltip, "Claude · Session (5h) · 13% used (Stale data)");
+    }
+
+    /// With several providers the lines are compact; the stale mark survives.
+    #[test]
+    fn compact_tooltip_lines_still_mark_a_stale_reading() {
+        let mut codex = fake_snapshot("codex", "Codex", 80.0);
+        codex.stale_error = Some("Timeout".to_string());
+        let claude = fake_snapshot("claude", "Claude", 57.0);
+        let cursor = fake_snapshot("cursor", "Cursor", 85.0);
+
+        let tooltip = build_tooltip(
+            &[&codex, &claude, &cursor],
+            codexbar::settings::Language::English,
+            true,
+        );
+
+        assert!(tooltip.chars().count() <= 63, "over budget: {tooltip}");
+        assert!(tooltip.contains("Codex Weekly ~80%"), "{tooltip}");
+        assert!(tooltip.contains("Claude 5h 57%"), "{tooltip}");
+        assert!(!tooltip.contains("~57%"), "{tooltip}");
+    }
+
+    /// Two accounts of one provider used to produce two identical-looking
+    /// lines. The tooltip shows the account the strip tile shows.
+    #[test]
+    fn tooltip_lists_one_line_per_provider() {
+        let mut personal = fake_snapshot("codex", "Codex", 20.0);
+        personal.account_id = Some("personal".to_string());
+        let mut work = fake_snapshot("codex", "Codex", 80.0);
+        work.account_id = Some("work".to_string());
+        let claude = fake_snapshot("claude", "Claude", 13.0);
+        let settings = Settings {
+            show_as_used: true,
+            ..Settings::default()
+        };
+
+        let tooltip = build_tooltip_for_settings(&[&personal, &work, &claude], &settings);
+
+        assert_eq!(tooltip.lines().count(), 2, "{tooltip}");
+        assert!(
+            tooltip.contains("80%"),
+            "the hottest seat is shown: {tooltip}"
+        );
+        assert!(!tooltip.contains("20%"), "{tooltip}");
+        assert!(
+            tooltip.lines().next().unwrap().starts_with("Codex"),
+            "{tooltip}"
+        );
+
+        let mut pinned = settings.clone();
+        pinned
+            .taskbar_account_by_provider
+            .insert("codex".to_string(), "personal".to_string());
+        let tooltip = build_tooltip_for_settings(&[&personal, &work, &claude], &pinned);
+        assert!(
+            tooltip.contains("20%"),
+            "the pinned seat is shown: {tooltip}"
+        );
+        assert!(!tooltip.contains("80%"), "{tooltip}");
+    }
+
+    #[test]
+    fn the_error_icon_means_no_provider_could_be_refreshed() {
+        let good = fake_snapshot("codex", "Codex", 20.0);
+        let mut kept = fake_snapshot("claude", "Claude", 13.0);
+        kept.stale_error = Some("Timeout".to_string());
+        let mut failed = fake_snapshot("cursor", "Cursor", 0.0);
+        failed.error = Some("Not signed in".to_string());
+
+        assert!(!every_provider_failed(&[]));
+        assert!(!every_provider_failed(&[&good]));
+        assert!(!every_provider_failed(&[&good, &kept, &failed]));
+        assert!(every_provider_failed(&[&kept, &failed]));
+        assert!(every_provider_failed(&[&failed]));
     }
 
     #[test]

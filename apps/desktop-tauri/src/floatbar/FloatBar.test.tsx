@@ -248,6 +248,32 @@ describe("FloatBar", () => {
     expect(title).not.toContain("state ");
   });
 
+  it("keeps the pill with a stale chip when the latest refresh failed", async () => {
+    tauriMocks.getLocaleStrings.mockResolvedValue(
+      buildBundle({ FreshnessStale: "Stale" }),
+    );
+    tauriMocks.getCachedProviders.mockResolvedValue([
+      {
+        ...snapshot("codex", "Codex", 40),
+        // A fresh timestamp: only the failed refresh makes this stale.
+        updatedAt: new Date().toISOString(),
+        staleError: "network timeout",
+      },
+    ]);
+    tauriMocks.getSettingsSnapshot.mockResolvedValue(settings());
+
+    const { container } = renderFloatBar(bootstrap());
+    await waitFor(() => {
+      expect(container.querySelector(".floatbar__pill")).toBeInTheDocument();
+    });
+    const pill = container.querySelector(".floatbar__pill");
+    // The provider is still on the bar with its last number, flagged stale.
+    expect(pill?.querySelector(".floatbar__pct")?.textContent).toBe("40%");
+    expect(pill?.classList.contains("floatbar__pill--stale")).toBe(true);
+    expect(pill?.querySelector(".floatbar__chip--stale")?.textContent).toBe("Stale");
+    expect(pill?.getAttribute("title")).toContain("network timeout");
+  });
+
   it("calm mode leads with a pace state and expands to the exact % on click", async () => {
     const calmProvider: ProviderUsageSnapshot = {
       ...snapshot("codex", "Codex", 60, {
