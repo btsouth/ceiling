@@ -40,15 +40,15 @@
 - Keep provider-specific logic inside the provider module instead of adding cross-provider branching.
 - Preserve clear error handling and user-facing diagnostics (`anyhow`/`thiserror` + friendly messages where applicable).
 - Use `tracing` for diagnostics; do not log raw secrets, cookies, or tokens.
-- Reuse existing dependencies and tooling. Add them only when needed for the
-  authorized change and explain why; routine implementation choices do not
-  require separate confirmation.
+- Reuse existing dependencies and tooling; add one only when the change needs it, and say why.
 
 ## Testing Guidelines
 - Add or extend focused Rust tests near the changed module (`#[cfg(test)]` unit tests are common in this repo).
 - For parser/fetcher changes, add deterministic samples/fixtures where practical.
-- Run focused Rust tests for backend changes and the relevant frontend checks for frontend changes. Run broader required checks once before delivery; explain any unverified paths.
-- For desktop/tray changes, validate through the Tauri build/dev flow in an isolated desktop or the known Windows test route. Follow the desktop isolation skill; report native behavior that remains unverified.
+- Locally, run focused Rust tests for backend changes and the relevant frontend checks for frontend changes. The
+  `Frontend`, `Rust / shared` and `Rust / desktop` jobs in `.github/workflows/ci.yml` run the full frontend tests,
+  both crates' `cargo test` and `clippy`, and `cargo fmt --check` on every pull request.
+- For desktop/tray changes, validate through the Tauri build/dev flow on Windows; report native behavior that remains unverified.
 
 ## Commit & PR Guidelines
 - Use short imperative commit messages (for example: `Fix Claude CLI parser`, `Improve cookie import errors`).
@@ -79,8 +79,6 @@
   on every update.
 
 ## Agent Notes
-- The default desktop app is the Tauri shell in `apps/desktop-tauri/`. The Rust crate owns shared backend logic
-  and the CLI.
 - New provider construction goes through `codexbar::core::instantiate_provider` — do not duplicate provider
   factories in shells or commands.
 - Keep provider data siloed: never show identity/plan/email fields from provider A in provider B UI.
@@ -88,8 +86,3 @@
 - Cookie import UX uses explicit browser selection in Preferences. Do not assume Chrome-only in general UI flows.
 - Be conservative with secret handling (manual cookies, API keys, token accounts); use existing redaction/storage helpers.
 - Prefer Windows-native validation for tray/DPAPI/browser-cookie behavior; WSL/Linux can be insufficient for those paths.
-
-## Worktrees
-- Use the assigned devbox task worktree for heavy work; otherwise follow the active machine policy. Reuse it through fixes.
-- Remove only this task's clean, landed worktree with `git worktree remove`. If Windows leaves an empty directory, confirm it is empty before removing it; do not blindly force-delete it.
-- Squash merges do not preserve branch ancestry. Check the branch's merged PR with the account wrapper and `pr list --state merged --head <branch> --json number,headRefName,headRefOid,title`. Compare `headRefOid` with `git rev-parse HEAD` before removing a worktree; a reused branch name can match an older merged PR.
