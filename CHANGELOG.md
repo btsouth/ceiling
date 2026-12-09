@@ -5,7 +5,7 @@
 A security and maintenance update.
 
 ### Security
-- **Updated serde_json** to 1.0.157, which fixes three RustSec advisories (RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659).
+- **Fixed three security issues** in the library Ceiling uses to read JSON data (serde_json 1.0.157, RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659).
 
 ### Changed
 - Updated the Windows API bindings and other libraries Ceiling is built on.
