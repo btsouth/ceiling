@@ -47,7 +47,8 @@
 - For parser/fetcher changes, add deterministic samples/fixtures where practical.
 - Locally, run focused Rust tests for backend changes and the relevant frontend checks for frontend changes. The
   `Frontend`, `Rust / shared` and `Rust / desktop` jobs in `.github/workflows/ci.yml` run the full frontend tests,
-  both crates' `cargo test` and `clippy`, and `cargo fmt --check` on every pull request.
+  both crates' `cargo test` and `clippy`, and `cargo fmt --check` on every pull request to `main`. For a PR
+  that targets another branch, run those checks yourself.
 - For desktop/tray changes, validate through the Tauri build/dev flow on Windows; report native behavior that remains unverified.
 
 ## Commit & PR Guidelines
