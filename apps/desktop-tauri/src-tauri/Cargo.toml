@@ -1,6 +1,6 @@
 [package]
 name = "codexbar-desktop-tauri"
-version = "1.5.54"
+version = "1.5.55"
 edition = "2024"
 publish = false
 

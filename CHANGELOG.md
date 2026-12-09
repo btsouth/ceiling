@@ -1,5 +1,15 @@
 # Changelog
 
+## [Ceiling] 1.5.55 - 2026-12-08
+
+A security and maintenance update.
+
+### Security
+- **Updated serde_json** to 1.0.157, which fixes three RustSec advisories (RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659).
+
+### Changed
+- Updated the Windows API bindings and other libraries Ceiling is built on.
+
 ## [Ceiling] 1.5.54 - 2026-11-29
 
 Update checks keep running in the background, a failed refresh keeps your last good reading marked as stale, and agent session discovery only contacts the SSH hosts you list.
