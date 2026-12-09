@@ -295,7 +295,7 @@ unsafe fn uia_buttons(hwnd: isize) -> Vec<AutomationButton> {
             (0..length)
                 .filter_map(|index| buttons.GetElement(index).ok())
                 .filter_map(|element| {
-                    let automation_id = element.CurrentAutomationId().ok()?.to_string();
+                    let automation_id = element.CurrentAutomationId().ok()?.display().to_string();
                     let rect = element.CurrentBoundingRectangle().ok()?;
                     Some(AutomationButton {
                         automation_id,
