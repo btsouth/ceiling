@@ -6,7 +6,12 @@ import type {
 } from "../types/bridge";
 import { useLocale } from "../hooks/useLocale";
 
-export default function AgentSessions() {
+export default function AgentSessions({
+  showTitle = true,
+}: {
+  /** The dashboard already titles the section in its header. */
+  showTitle?: boolean;
+} = {}) {
   const { t } = useLocale();
   const [result, setResult] = useState<AgentSessionDiscoveryResult | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -38,7 +43,7 @@ export default function AgentSessions() {
   return (
     <section className="agent-sessions" aria-label={t("AgentSessionsTitle")}>
       <div className="agent-sessions__header">
-        <strong>{t("AgentSessionsTitle")}</strong>
+        {showTitle ? <strong>{t("AgentSessionsTitle")}</strong> : <span />}
         <button type="button" onClick={refresh}>{t("ActionRefresh")}</button>
       </div>
       {!result && <p>{t("AgentSessionsLoading")}</p>}

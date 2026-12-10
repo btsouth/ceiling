@@ -7063,6 +7063,42 @@ textarea::selection {
   color: var(--provider-status-error);
 }
 
+/* Dashboard section: the page header already titles it, so drop the panel
+   chrome and match the Accounts cards and links. */
+.dashboard-body .agent-sessions {
+  padding: 0;
+  border-bottom: 0;
+  gap: 8px;
+  font-size: 12.5px;
+}
+.dashboard-body .agent-sessions__header > button {
+  padding: 4px 2px;
+  border: none;
+  font: inherit;
+  color: var(--ceiling-accent);
+  background: transparent;
+  cursor: pointer;
+}
+.dashboard-body .agent-sessions__header > button:hover {
+  text-decoration: underline;
+}
+.dashboard-body .agent-sessions__row {
+  padding: 12px 14px;
+  border: 1px solid var(--ceiling-glass-border);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--ceiling-glass-bg, transparent) 55%, transparent);
+  font: inherit;
+  text-align: left;
+  transition: background 0.15s ease;
+}
+.dashboard-body .agent-sessions__row:hover {
+  background: color-mix(in srgb, var(--ceiling-glass-bg, transparent) 72%, transparent);
+}
+.dashboard-body .agent-sessions__row:focus-visible {
+  outline: 2px solid var(--focus-ring, var(--ceiling-accent));
+  outline-offset: 2px;
+}
+
 /* ── Dashboard chrome (pop-out window): rail + header + status bar ─────── */
 .dashboard-shell {
   display: flex;
