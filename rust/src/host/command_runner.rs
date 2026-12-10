@@ -158,9 +158,14 @@ impl CommandRunner {
             .then(|| deadline.min(Instant::now() + Self::EXIT_GRACE));
         let exit_code = Self::finish_child(&mut child, wait_until);
 
+        // A process still running when the deadline ended the exit wait was
+        // killed by the timeout, so say so.
+        let timed_out = end == CaptureEnd::TimedOut
+            || (exit_code.is_none() && wait_until.is_some_and(|until| until >= deadline));
+
         Ok(CommandResult {
             text: output,
-            timed_out: end == CaptureEnd::TimedOut,
+            timed_out,
             exit_code,
         })
     }
@@ -619,6 +624,25 @@ mod tests {
 
         assert!(!result.timed_out);
         assert_eq!(result.exit_code, Some(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_process_that_outlives_the_deadline_after_closing_output_times_out() {
+        let options = CommandOptions {
+            initial_delay: Duration::ZERO,
+            timeout: Duration::from_millis(300),
+            extra_args: vec![
+                "-c".to_string(),
+                "exec >/dev/null 2>&1; sleep 5".to_string(),
+            ],
+            ..CommandOptions::default()
+        };
+
+        let result = CommandRunner::new().run("sh", None, &options).unwrap();
+
+        assert!(result.timed_out);
+        assert_eq!(result.exit_code, None);
     }
 
     /// A timeout must take the CLI's own children too; killing only the

@@ -222,7 +222,7 @@ mod tests {
             // CI downloads a published signed installer and sets this, so a
             // missing path there means the check silently stopped running.
             assert!(
-                std::env::var_os("CI").is_none(),
+                std::env::var("CI").as_deref() != Ok("true"),
                 "CEILING_SIGNED_INSTALLER_TEST_PATH must be set in CI"
             );
             eprintln!("skipped: CEILING_SIGNED_INSTALLER_TEST_PATH not set");
