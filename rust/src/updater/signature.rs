@@ -219,6 +219,12 @@ mod tests {
     #[test]
     fn signed_ceiling_release_fixture_is_accepted_when_provided() {
         let Some(path) = std::env::var_os("CEILING_SIGNED_INSTALLER_TEST_PATH") else {
+            // CI downloads a published signed installer and sets this, so a
+            // missing path there means the check silently stopped running.
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "CEILING_SIGNED_INSTALLER_TEST_PATH must be set in CI"
+            );
             eprintln!("skipped: CEILING_SIGNED_INSTALLER_TEST_PATH not set");
             return;
         };
