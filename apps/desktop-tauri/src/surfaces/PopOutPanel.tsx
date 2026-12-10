@@ -35,8 +35,9 @@ import {
   formatDashboardFreshness,
 } from "../lib/dashboardFreshness";
 import { Dropdown } from "../components/Dropdown";
+import AgentSessions from "../components/AgentSessions";
 
-type DashboardSection = "overview" | "activity" | "accounts" | "charts";
+type DashboardSection = "overview" | "activity" | "accounts" | "charts" | "sessions";
 
 const RAIL_ICON = {
   fill: "none",
@@ -80,6 +81,15 @@ function IconBars() {
       <path d="M6 20V10" />
       <path d="M12 20V4" />
       <path d="M18 20v-7" />
+    </svg>
+  );
+}
+function IconTerminal() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden {...RAIL_ICON}>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <path d="M7 9l3 3-3 3" />
+      <path d="M13 15h4" />
     </svg>
   );
 }
@@ -223,6 +233,13 @@ export default function PopOutPanel({
   );
 
   const [activeSection, setActiveSection] = useState<DashboardSection>("overview");
+  const sessionsEnabled = settings.agentSessionsEnabled ?? false;
+
+  // Turning the setting off while the Sessions section is open drops back to
+  // Overview instead of leaving an empty page with no rail button.
+  useEffect(() => {
+    if (!sessionsEnabled && activeSection === "sessions") setActiveSection("overview");
+  }, [activeSection, sessionsEnabled]);
 
   useEffect(() => {
     if (dashboardBodyRef.current) dashboardBodyRef.current.scrollTop = 0;
@@ -267,6 +284,11 @@ export default function PopOutPanel({
     { id: "activity", label: "Activity", icon: <IconClock /> },
     { id: "accounts", label: "Accounts", icon: <IconUsers /> },
     { id: "charts", label: "Charts", icon: <IconBars /> },
+    // Agent Sessions used to live only in the retired compact tray panel, so
+    // the dashboard is the one place a user can reach it.
+    ...(sessionsEnabled
+      ? [{ id: "sessions" as const, label: t("AgentSessionsTitle"), icon: <IconTerminal /> }]
+      : []),
   ];
   const sectionMeta: Record<
     DashboardSection,
@@ -287,6 +309,11 @@ export default function PopOutPanel({
       title: "Charts",
       sub: "Usage over time",
       blurb: "Limits and local usage trends, per provider.",
+    },
+    sessions: {
+      title: t("AgentSessionsTitle"),
+      sub: "Running Codex and Claude sessions",
+      blurb: "",
     },
   };
   const meta = sectionMeta[activeSection];
@@ -432,6 +459,8 @@ export default function PopOutPanel({
                 hideEmail={settings.hidePersonalInfo}
                 onManage={() => openSettingsWindow("providers")}
               />
+            ) : activeSection === "sessions" ? (
+              <AgentSessions showTitle={false} />
             ) : null}
           </div>
 

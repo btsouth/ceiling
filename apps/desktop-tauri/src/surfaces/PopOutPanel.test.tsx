@@ -20,6 +20,8 @@ const tauriMocks = vi.hoisted(() => ({
   getLocaleStrings: vi.fn(),
   setUiLanguage: vi.fn(),
   getDetectedProviderAccounts: vi.fn(),
+  listAgentSessions: vi.fn(),
+  focusAgentSession: vi.fn(),
 }));
 
 const eventMocks = vi.hoisted(() => ({
@@ -259,6 +261,7 @@ describe("PopOutPanel", () => {
         ThemeAutoOption: "Auto (system)",
         ThemeLightOption: "Light",
         ThemeDarkOption: "Dark",
+        AgentSessionsTitle: "Agent Sessions",
       }),
     );
     tauriMocks.openFlyoutWindow.mockResolvedValue(undefined);
@@ -335,6 +338,48 @@ describe("PopOutPanel", () => {
     expect(container.querySelector(".accounts-panel")).not.toBeNull();
     expect(container.querySelector(".account-card")).not.toBeNull();
     expect(container.querySelector(".dashboard-placeholder")).toBeNull();
+  });
+
+  it("reaches Agent Sessions from the rail and focuses a session", async () => {
+    const session = {
+      id: "s1",
+      provider: "claude" as const,
+      source: "cli" as const,
+      state: "active" as const,
+      pid: 4242,
+      transcriptPath: null,
+      host: "local",
+      workspace: { cwd: "C:\\work\\ceiling", projectName: "ceiling" },
+      activity: { startedAt: null, lastActivityAt: null },
+      focusTarget: { kind: "process" as const, pid: 4242 },
+    };
+    tauriMocks.listAgentSessions.mockResolvedValue({
+      status: "hosts",
+      hosts: [{ host: "local", sessions: [session], error: null }],
+    });
+    tauriMocks.focusAgentSession.mockResolvedValue({ status: "focused" });
+    const { container } = renderPopOut([provider("codex", "Codex", 80)], undefined, [], {
+      agentSessionsEnabled: true,
+    });
+
+    fireEvent.click(await screen.findByRole("button", { name: "Agent Sessions" }));
+    expect(container.querySelector(".dashboard-header__title")?.textContent).toBe(
+      "Agent Sessions",
+    );
+    fireEvent.click(await screen.findByRole("button", { name: /ceiling/ }));
+    await waitFor(() => {
+      expect(tauriMocks.focusAgentSession).toHaveBeenCalledWith(session);
+    });
+  });
+
+  it("hides the Agent Sessions section while the setting is off", async () => {
+    const { container } = renderPopOut([provider("codex", "Codex", 80)]);
+
+    await waitFor(() => {
+      expect(container.querySelector(".dashboard")).not.toBeNull();
+    });
+    expect(screen.queryByRole("button", { name: "Agent Sessions" })).toBeNull();
+    expect(tauriMocks.listAgentSessions).not.toHaveBeenCalled();
   });
 
   it("opens Settings from the rail", async () => {

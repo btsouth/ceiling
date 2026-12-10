@@ -3,6 +3,7 @@
 ## [Ceiling] Unreleased
 
 ### Fixed
+- **Agent Sessions is back in the dashboard.** With "Show active Codex and Claude sessions" on, the dashboard has an Agent Sessions section in its left rail. It had been stuck in an old tray panel that nothing opens anymore.
 - **Agent Sessions finds and focuses local sessions on Windows.** Local Codex and Claude sessions now show up, and clicking one brings its window to the front instead of showing "could not enumerate application windows".
 
 ## [Ceiling] 1.5.55 - 2026-12-08
