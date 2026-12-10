@@ -1,5 +1,10 @@
 # Changelog
 
+## [Ceiling] Unreleased
+
+### Fixed
+- **Agent Sessions finds and focuses local sessions on Windows.** Local Codex and Claude sessions now show up, and clicking one brings its window to the front instead of showing "could not enumerate application windows".
+
 ## [Ceiling] 1.5.55 - 2026-12-08
 
 A security and maintenance update.
