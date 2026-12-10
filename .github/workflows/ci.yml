@@ -63,6 +63,20 @@ jobs:
       - name: Test Store submission status handling
         shell: pwsh
         run: .\scripts\ci\test-store-submission-status.ps1
+      # The updater test that accepts a real signed Ceiling installer needs one
+      # on disk. Use a published release, pinned by hash, so a CI run checks the
+      # same Authenticode chain and publisher identity users' updates go through.
+      - name: Download signed installer fixture
+        shell: pwsh
+        env:
+          FIXTURE_URL: https://github.com/btsouth/ceiling/releases/download/v1.5.55/Ceiling-1.5.55-Setup.exe
+          FIXTURE_SHA256: 0606066013aa9edbd43ff65a9975d9017413172f1d760a557c940ee7d05ada33
+        run: |
+          $path = Join-Path $env:RUNNER_TEMP 'Ceiling-1.5.55-Setup.exe'
+          Invoke-WebRequest -Uri $env:FIXTURE_URL -OutFile $path
+          $hash = (Get-FileHash -Algorithm SHA256 $path).Hash
+          if ($hash -ne $env:FIXTURE_SHA256) { throw "Installer fixture hash mismatch: $hash" }
+          "CEILING_SIGNED_INSTALLER_TEST_PATH=$path" >> $env:GITHUB_ENV
       - run: cargo test --manifest-path rust/Cargo.toml
       - run: cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
 

@@ -110,6 +110,8 @@ pub struct CommandRunner {
 
 impl CommandRunner {
     const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
+    /// How long a process that closed its output gets to exit on its own.
+    const EXIT_GRACE: Duration = Duration::from_secs(2);
     pub fn new() -> Self {
         Self {
             env_additions: HashMap::new(),
@@ -148,9 +150,18 @@ impl CommandRunner {
         Self::send_initial_input(&mut child, input, options.initial_delay, deadline);
 
         // Capture output
-        let (output, timed_out) = self.capture_output(&mut child, options, deadline)?;
+        let (output, end) = self.capture_output(&mut child, options, deadline)?;
 
-        let exit_code = Self::finish_child(&mut child);
+        // A process that closed its output is about to exit, but may not have
+        // yet: give it a moment so its exit code is read instead of killing it.
+        let wait_until = (end == CaptureEnd::StreamsClosed)
+            .then(|| deadline.min(Instant::now() + Self::EXIT_GRACE));
+        let exit_code = Self::finish_child(&mut child, wait_until);
+
+        // A process still running when the deadline ended the exit wait was
+        // killed by the timeout, so say so.
+        let timed_out = end == CaptureEnd::TimedOut
+            || (exit_code.is_none() && wait_until.is_some_and(|until| until >= deadline));
 
         Ok(CommandResult {
             text: output,
@@ -249,18 +260,23 @@ impl CommandRunner {
         let _ = stdin.flush();
     }
 
-    fn finish_child(child: &mut Child) -> Option<i32> {
-        match child.try_wait() {
-            Ok(Some(status)) => status.code(),
-            Ok(None) => {
-                // Take the whole tree: on Windows the child is often a `.cmd`
-                // shim whose real work runs in a process below it.
-                super::process_tree::kill_tree(child.id());
-                let _ = child.kill();
-                let _ = child.wait();
-                None
+    fn finish_child(child: &mut Child, wait_until: Option<Instant>) -> Option<i32> {
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return status.code(),
+                Ok(None) if wait_until.is_some_and(|until| Instant::now() < until) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(None) => {
+                    // Take the whole tree: on Windows the child is often a `.cmd`
+                    // shim whose real work runs in a process below it.
+                    super::process_tree::kill_tree(child.id());
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                Err(_) => return None,
             }
-            Err(_) => None,
         }
     }
 
@@ -270,7 +286,7 @@ impl CommandRunner {
         child: &mut Child,
         options: &CommandOptions,
         deadline: Instant,
-    ) -> Result<(String, bool), CommandError> {
+    ) -> Result<(String, CaptureEnd), CommandError> {
         let mut output = String::new();
         let mut last_output_time = Instant::now();
         let (sender, receiver) = mpsc::channel();
@@ -280,7 +296,7 @@ impl CommandRunner {
 
         loop {
             if Self::past_deadline(deadline) {
-                return Ok((output, true));
+                return Ok((output, CaptureEnd::TimedOut));
             }
             if Self::idle_timed_out(options.idle_timeout, last_output_time) {
                 break;
@@ -306,7 +322,7 @@ impl CommandRunner {
                 Ok(StreamEvent::Closed) => {
                     closed_streams += 1;
                     if closed_streams == 2 {
-                        break;
+                        return Ok((output, CaptureEnd::StreamsClosed));
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -314,7 +330,7 @@ impl CommandRunner {
             }
         }
 
-        Ok((output, false))
+        Ok((output, CaptureEnd::Stopped))
     }
 
     fn stdout_reader(child: &mut Child) -> Result<BufReader<ChildStdout>, CommandError> {
@@ -436,6 +452,17 @@ impl Default for CommandRunner {
     }
 }
 
+/// Why output capture ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureEnd {
+    /// The process closed stdout and stderr.
+    StreamsClosed,
+    /// A stop condition or the idle timeout ended capture early.
+    Stopped,
+    /// The overall timeout passed.
+    TimedOut,
+}
+
 enum StreamEvent {
     Line { text: String, capture: bool },
     Closed,
@@ -554,6 +581,68 @@ mod tests {
             "timeout took {:?}",
             started.elapsed()
         );
+    }
+
+    /// The exit code must survive the gap between a process closing its
+    /// output and actually exiting. Reading it the moment output closed lost it
+    /// (and killed the process), so Windows session discovery always failed.
+    #[cfg(windows)]
+    #[test]
+    fn exit_code_is_read_after_output_closes() {
+        let options = CommandOptions {
+            initial_delay: Duration::ZERO,
+            extra_args: vec![
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                "Write-Output ok".to_string(),
+            ],
+            ..CommandOptions::default()
+        };
+
+        let result = CommandRunner::new()
+            .run("powershell.exe", None, &options)
+            .unwrap();
+
+        assert!(!result.timed_out);
+        assert_eq!(result.exit_code, Some(0), "output: {:?}", result.text);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_code_is_read_after_output_closes() {
+        let options = CommandOptions {
+            initial_delay: Duration::ZERO,
+            extra_args: vec![
+                "-c".to_string(),
+                "echo ok; exec >/dev/null 2>&1; sleep 0.3; exit 3".to_string(),
+            ],
+            ..CommandOptions::default()
+        };
+
+        let result = CommandRunner::new().run("sh", None, &options).unwrap();
+
+        assert!(!result.timed_out);
+        assert_eq!(result.exit_code, Some(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_process_that_outlives_the_deadline_after_closing_output_times_out() {
+        let options = CommandOptions {
+            initial_delay: Duration::ZERO,
+            timeout: Duration::from_millis(300),
+            extra_args: vec![
+                "-c".to_string(),
+                "exec >/dev/null 2>&1; sleep 5".to_string(),
+            ],
+            ..CommandOptions::default()
+        };
+
+        let result = CommandRunner::new().run("sh", None, &options).unwrap();
+
+        assert!(result.timed_out);
+        assert_eq!(result.exit_code, None);
     }
 
     /// A timeout must take the CLI's own children too; killing only the
