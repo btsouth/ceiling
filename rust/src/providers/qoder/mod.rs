@@ -384,7 +384,7 @@ fn rate_window_from_object(
         ],
     )
     .map(|value| crate::core::to_percent(value, fraction_scale))
-    .or_else(|| match (used, total) {
+    .or(match (used, total) {
         (Some(used), Some(total)) if total > 0.0 => Some(used / total * 100.0),
         _ => None,
     })?;

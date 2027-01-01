@@ -1,47 +1,3 @@
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::agent_sessions::{
-        AgentSession, AgentSessionActivity, AgentSessionFocusTarget, AgentSessionProvider,
-        AgentSessionSource, AgentSessionState, AgentSessionWorkspace,
-    };
-
-    fn sample() -> AgentSession {
-        AgentSession {
-            id: "session-1".into(),
-            provider: AgentSessionProvider::Codex,
-            source: AgentSessionSource::Cli,
-            state: AgentSessionState::Active,
-            pid: Some(42),
-            transcript_path: None,
-            host: "DESKTOP".into(),
-            workspace: AgentSessionWorkspace {
-                cwd: Some(r"C:\work\demo".into()),
-                project_name: Some("demo".into()),
-            },
-            activity: AgentSessionActivity {
-                started_at: None,
-                last_activity_at: None,
-            },
-            focus_target: AgentSessionFocusTarget::Process { pid: 42 },
-        }
-    }
-
-    #[test]
-    fn brief_output_is_one_safe_line() {
-        let line = render_brief(&sample());
-        assert_eq!(line, "active codex cli DESKTOP demo (session-1)");
-        assert!(!line.contains("C:\\work"));
-    }
-
-    #[test]
-    fn json_output_contains_typed_session_fields() {
-        let output = serde_json::to_string(&sample()).expect("session JSON");
-        assert!(output.contains("\"provider\":\"codex\""));
-        assert!(output.contains("\"focusTarget\""));
-        assert!(!output.contains("rawCommand"));
-    }
-}
 use crate::agent_sessions::{
     AgentSession, AgentSessionDiscovery, AgentSessionDiscoveryMode, AgentSessionDiscoveryResult,
     SessionFocusResult, focus_session,
@@ -193,5 +149,50 @@ fn provider_label(session: &AgentSession) -> &'static str {
     match session.provider {
         crate::agent_sessions::AgentSessionProvider::Codex => "codex",
         crate::agent_sessions::AgentSessionProvider::Claude => "claude",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_sessions::{
+        AgentSession, AgentSessionActivity, AgentSessionFocusTarget, AgentSessionProvider,
+        AgentSessionSource, AgentSessionState, AgentSessionWorkspace,
+    };
+
+    fn sample() -> AgentSession {
+        AgentSession {
+            id: "session-1".into(),
+            provider: AgentSessionProvider::Codex,
+            source: AgentSessionSource::Cli,
+            state: AgentSessionState::Active,
+            pid: Some(42),
+            transcript_path: None,
+            host: "DESKTOP".into(),
+            workspace: AgentSessionWorkspace {
+                cwd: Some(r"C:\work\demo".into()),
+                project_name: Some("demo".into()),
+            },
+            activity: AgentSessionActivity {
+                started_at: None,
+                last_activity_at: None,
+            },
+            focus_target: AgentSessionFocusTarget::Process { pid: 42 },
+        }
+    }
+
+    #[test]
+    fn brief_output_is_one_safe_line() {
+        let line = render_brief(&sample());
+        assert_eq!(line, "active codex cli DESKTOP demo (session-1)");
+        assert!(!line.contains("C:\\work"));
+    }
+
+    #[test]
+    fn json_output_contains_typed_session_fields() {
+        let output = serde_json::to_string(&sample()).expect("session JSON");
+        assert!(output.contains("\"provider\":\"codex\""));
+        assert!(output.contains("\"focusTarget\""));
+        assert!(!output.contains("rawCommand"));
     }
 }
