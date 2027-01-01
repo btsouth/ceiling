@@ -209,7 +209,7 @@ impl NormalizedTokens {
     /// Share of processed tokens served from cache. `None` with no activity.
     pub fn cache_read_percent(&self) -> Option<f64> {
         let processed = self.processed();
-        (processed > 0).then(|| (self.cache_read_tokens as f64 / processed as f64) * 100.0)
+        (processed > 0).then_some((self.cache_read_tokens as f64 / processed as f64) * 100.0)
     }
 }
 

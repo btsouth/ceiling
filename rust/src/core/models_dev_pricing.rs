@@ -1,478 +1,3 @@
-#[cfg(test)]
-mod tests {
-    use super::{
-        ModelsDevCache, ModelsDevCacheArtifact, ModelsDevCatalog, ModelsDevRefreshCoordinator,
-        fingerprint_catalog_at, fingerprint_catalog_prices,
-    };
-    use std::path::PathBuf;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{Duration, UNIX_EPOCH};
-
-    /// Two providers with two models each, written in a caller-chosen key
-    /// order. `ModelsDevCatalog` stores both levels in `HashMap`s, so the
-    /// order the JSON arrives in is the order the maps iterate in.
-    fn catalog_two_providers(input_per_million: f64, reversed: bool) -> ModelsDevCatalog {
-        let openai = format!(
-            r#""openai": {{
-                "id": "openai",
-                "models": {{
-                    "openai/gpt-fresh": {{
-                        "id": "openai/gpt-fresh",
-                        "cost": {{ "input": {input_per_million}, "output": 10 }}
-                    }},
-                    "openai/gpt-mini": {{
-                        "id": "openai/gpt-mini",
-                        "cost": {{ "input": 0.25, "output": 2 }}
-                    }}
-                }}
-            }}"#
-        );
-        let anthropic = r#""anthropic": {
-                "id": "anthropic",
-                "models": {
-                    "anthropic/claude-sonnet": {
-                        "id": "anthropic/claude-sonnet",
-                        "cost": { "input": 3, "output": 15 }
-                    },
-                    "anthropic/claude-haiku": {
-                        "id": "anthropic/claude-haiku",
-                        "cost": { "input": 1, "output": 5 }
-                    }
-                }
-            }"#
-        .to_string();
-        let ordered = if reversed {
-            format!("{{{anthropic}, {openai}}}")
-        } else {
-            format!("{{{openai}, {anthropic}}}")
-        };
-        ModelsDevCatalog::decode(&ordered).expect("catalog")
-    }
-
-    /// A one-model catalog, enough to tell two saves apart by lookup.
-    fn catalog_priced_at(input_per_million: f64) -> ModelsDevCatalog {
-        ModelsDevCatalog::decode(&format!(
-            r#"{{
-                "openai": {{
-                    "id": "openai",
-                    "models": {{
-                        "openai/gpt-fresh": {{
-                            "id": "openai/gpt-fresh",
-                            "cost": {{ "input": {input_per_million}, "output": 10 }}
-                        }}
-                    }}
-                }}
-            }}"#
-        ))
-        .expect("catalog")
-    }
-
-    #[test]
-    fn save_writes_a_complete_catalog_to_disk() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let now = UNIX_EPOCH + Duration::from_secs(1_000);
-
-        assert!(ModelsDevCache::save(
-            catalog_priced_at(2.5),
-            now,
-            Some(dir.path())
-        ));
-
-        // Read the file rather than calling `load`. `load` consults CACHE_MEMO,
-        // which `save` just populated in this process, so it would return the
-        // in-memory artifact even if nothing reached disk.
-        let path = ModelsDevCache::cache_path(Some(dir.path()));
-        let on_disk: ModelsDevCacheArtifact =
-            serde_json::from_slice(&std::fs::read(&path).expect("read the cache file"))
-                .expect("the file itself must hold a complete catalog");
-        assert_eq!(
-            on_disk
-                .catalog
-                .lookup("openai", "gpt-fresh")
-                .expect("pricing")
-                .input_cost_per_token,
-            2.5e-6
-        );
-        assert_eq!(on_disk.version, ModelsDevCache::ARTIFACT_VERSION);
-    }
-
-    /// SBS-941: a daily refetch rewrites `fetched_at` and reshuffles HashMap
-    /// keys. The fingerprint that invalidates dollar caches must ignore both.
-    #[test]
-    fn price_fingerprint_ignores_fetch_time_and_key_order() {
-        let first = catalog_priced_at(2.5);
-        let second = catalog_priced_at(2.5);
-        assert_eq!(
-            fingerprint_catalog_prices(&first),
-            fingerprint_catalog_prices(&second)
-        );
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let early = UNIX_EPOCH + Duration::from_secs(1_000);
-        let later = UNIX_EPOCH + Duration::from_secs(1_000 + 24 * 60 * 60);
-        assert!(ModelsDevCache::save(
-            catalog_priced_at(2.5),
-            early,
-            Some(dir.path())
-        ));
-        let first_bytes = std::fs::read(ModelsDevCache::cache_path(Some(dir.path()))).unwrap();
-        assert!(ModelsDevCache::save(
-            catalog_priced_at(2.5),
-            later,
-            Some(dir.path())
-        ));
-        let second_bytes = std::fs::read(ModelsDevCache::cache_path(Some(dir.path()))).unwrap();
-        assert_ne!(
-            first_bytes, second_bytes,
-            "a refetch must actually rewrite the artifact"
-        );
-
-        let first_artifact: ModelsDevCacheArtifact =
-            serde_json::from_slice(&first_bytes).expect("first artifact");
-        let second_artifact: ModelsDevCacheArtifact =
-            serde_json::from_slice(&second_bytes).expect("second artifact");
-        assert_eq!(
-            fingerprint_catalog_prices(&first_artifact.catalog),
-            fingerprint_catalog_prices(&second_artifact.catalog)
-        );
-        assert_ne!(
-            fingerprint_catalog_prices(&catalog_priced_at(2.5)),
-            fingerprint_catalog_prices(&catalog_priced_at(3.0))
-        );
-    }
-
-    /// The sort inside the fingerprint is the only thing standing between a
-    /// reshuffled `HashMap` and a daily cache wipe, so exercise both levels
-    /// with more than one key.
-    #[test]
-    fn price_fingerprint_ignores_provider_and_model_key_order() {
-        assert_eq!(
-            fingerprint_catalog_prices(&catalog_two_providers(2.5, false)),
-            fingerprint_catalog_prices(&catalog_two_providers(2.5, true))
-        );
-        assert_ne!(
-            fingerprint_catalog_prices(&catalog_two_providers(2.5, false)),
-            fingerprint_catalog_prices(&catalog_two_providers(3.0, true)),
-            "a rate change still has to move the fingerprint"
-        );
-    }
-
-    /// Identifiers are folded in one after another. Without a length frame,
-    /// `("ab", "c")` and `("a", "bc")` hash the same, so a rename between two
-    /// models could hide a rate change.
-    #[test]
-    fn price_fingerprint_frames_identifiers() {
-        let split = |first: &str, second: &str| {
-            ModelsDevCatalog::decode(&format!(
-                r#"{{
-                    "openai": {{
-                        "id": "openai",
-                        "models": {{
-                            "{first}": {{
-                                "id": "{second}",
-                                "cost": {{ "input": 1, "output": 2 }}
-                            }}
-                        }}
-                    }}
-                }}"#
-            ))
-            .expect("catalog")
-        };
-        assert_ne!(
-            fingerprint_catalog_prices(&split("ab", "c")),
-            fingerprint_catalog_prices(&split("a", "bc"))
-        );
-    }
-
-    /// SBS-941: `lookup` refuses a catalog past `CACHE_TTL`, so anything priced
-    /// while it was stale used the built-in rate card. Hashing the stale file
-    /// would make the refresh that revives the same rates a no-op, and the
-    /// fallback dollars would survive the rescan that is supposed to fix them.
-    #[test]
-    fn price_fingerprint_treats_a_stale_catalog_as_no_catalog() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = Some(dir.path());
-        let fetched = UNIX_EPOCH + Duration::from_secs(1_000);
-        let fresh = fetched + Duration::from_secs(60 * 60);
-        let expired = fetched + Duration::from_secs(25 * 60 * 60);
-
-        assert_eq!(
-            fingerprint_catalog_at(fresh, root),
-            0,
-            "no catalog on disk hashes as no catalog"
-        );
-
-        assert!(ModelsDevCache::save(catalog_priced_at(2.5), fetched, root));
-        let priced = fingerprint_catalog_at(fresh, root);
-        assert_ne!(priced, 0, "a usable catalog has to hash to something");
-        assert_eq!(
-            fingerprint_catalog_at(expired, root),
-            0,
-            "a catalog `lookup` refuses must hash as no catalog"
-        );
-
-        // The daily refetch that finds the same rates: new `fetched_at`, same
-        // prices. It must revive the fingerprint the fresh catalog had, so the
-        // fallback-priced records written while it was stale get dropped.
-        assert!(ModelsDevCache::save(catalog_priced_at(2.5), expired, root));
-        assert_eq!(fingerprint_catalog_at(expired, root), priced);
-
-        assert!(ModelsDevCache::save(catalog_priced_at(3.0), expired, root));
-        assert_ne!(fingerprint_catalog_at(expired, root), priced);
-    }
-
-    /// SBS-870: `File::create` truncated the live cache to zero bytes before
-    /// the new JSON landed. A second process reading in that window - or this
-    /// one dying mid-write - lost a good catalog and reported no prices.
-    ///
-    /// This test holds a real, live handle open on the cache the way a
-    /// concurrent reader mid-`load` would, then triggers a second `save`, and
-    /// is not platform-gated: it must fail on `windows-latest` CI (where the
-    /// unix-only inode check above never ran) if `save` regresses to
-    /// `File::create` + `write_all`.
-    ///
-    /// Deliberately says nothing about whether the second `save` reports
-    /// success. On Unix `rename` always wins over an open reader, but on
-    /// Windows `MoveFileExW` racing a held handle is nondeterministic: ten
-    /// repeats of this test on this machine gave failure, failure, then
-    /// success. Asserting either outcome buys a flaky test. So this asserts
-    /// only the property that holds under both outcomes and that a truncating
-    /// write breaks:
-    ///
-    /// - replace won  -> the path points at the new file and this handle still
-    ///   holds the whole old one
-    /// - replace lost -> nothing was written, so the old file is untouched
-    /// - `File::create` -> the file this handle is reading is truncated to
-    ///   zero underneath it, and the parse below fails
-    ///
-    /// The Windows nondeterminism is worth knowing about beyond the test: a
-    /// `save` there can genuinely fail while another process holds the cache
-    /// open. It fails closed, keeping the previous catalog, and the next
-    /// refresh retries.
-    #[test]
-    fn save_does_not_overwrite_the_cache_while_a_reader_holds_it_open() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let now = UNIX_EPOCH + Duration::from_secs(1_000);
-        let path = ModelsDevCache::cache_path(Some(dir.path()));
-
-        assert!(ModelsDevCache::save(
-            catalog_priced_at(2.5),
-            now,
-            Some(dir.path())
-        ));
-
-        // Hold the file open the way a concurrent reader mid-`load` would.
-        let mut reader = std::fs::File::open(&path).expect("open the live cache");
-
-        let _ = ModelsDevCache::save(catalog_priced_at(9.0), now, Some(dir.path()));
-
-        let mut previous = Vec::new();
-        std::io::Read::read_to_end(&mut reader, &mut previous).expect("read the held handle");
-        let held = serde_json::from_slice::<ModelsDevCacheArtifact>(&previous)
-            .expect("the held handle must still see a complete catalog");
-        assert_eq!(
-            held.catalog
-                .lookup("openai", "gpt-fresh")
-                .expect("pricing")
-                .input_cost_per_token,
-            2.5e-6,
-            "the concurrent reader must still get the pre-save catalog, not a \
-             truncated or half-rewritten one"
-        );
-    }
-
-    #[test]
-    fn save_leaves_no_temp_file_behind() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let now = UNIX_EPOCH + Duration::from_secs(1_000);
-        let path = ModelsDevCache::cache_path(Some(dir.path()));
-
-        assert!(ModelsDevCache::save(
-            catalog_priced_at(2.5),
-            now,
-            Some(dir.path())
-        ));
-
-        let parent = path.parent().expect("cache dir");
-        let stray: Vec<_> = std::fs::read_dir(parent)
-            .expect("read cache dir")
-            .filter_map(Result::ok)
-            .map(|entry| entry.file_name())
-            .filter(|name| name != "models-dev-v1.json")
-            .collect();
-        assert!(stray.is_empty(), "left temp files behind: {stray:?}");
-    }
-
-    #[test]
-    fn decodes_top_level_provider_map_and_converts_million_token_rates() {
-        let catalog = ModelsDevCatalog::decode(
-            r#"{
-                "openai": {
-                    "id": "openai",
-                    "models": {
-                        "openai/gpt-fresh": {
-                            "id": "openai/gpt-fresh",
-                            "cost": {
-                                "input": 2.5,
-                                "output": 10,
-                                "cache_read": 0.25,
-                                "cache_write": 3.75,
-                                "context_over_200k": {
-                                    "input": 5,
-                                    "output": 15,
-                                    "cache_read": 0.5,
-                                    "cache_write": 7.5
-                                }
-                            }
-                        }
-                    }
-                },
-                "anthropic": {
-                    "models": {
-                        "claude-fresh": {
-                            "id": "claude-fresh",
-                            "cost": { "input": 3, "output": 15 }
-                        }
-                    }
-                }
-            }"#,
-        )
-        .expect("top-level catalog");
-
-        let pricing = catalog.lookup("openai", "gpt-fresh").expect("pricing");
-        assert_eq!(pricing.input_cost_per_token, 2.5e-6);
-        assert_eq!(pricing.output_cost_per_token, 10e-6);
-        assert_eq!(pricing.cache_read_input_cost_per_token, Some(0.25e-6));
-        assert_eq!(pricing.cache_write_input_cost_per_token, Some(3.75e-6));
-        assert_eq!(pricing.threshold_tokens, Some(200_000));
-        assert_eq!(pricing.input_cost_per_token_above_threshold, Some(5e-6));
-    }
-
-    #[test]
-    fn decodes_providers_envelope() {
-        let catalog = ModelsDevCatalog::decode(
-            r#"{
-                "providers": {
-                    "anthropic": {
-                        "id": "anthropic",
-                        "models": {
-                            "claude-fresh": {
-                                "id": "claude-fresh",
-                                "cost": { "input": 3, "output": 15 }
-                            }
-                        }
-                    },
-                    "openai": {
-                        "models": {
-                            "gpt-fresh": {
-                                "id": "gpt-fresh",
-                                "cost": { "input": 2.5, "output": 10 }
-                            }
-                        }
-                    }
-                }
-            }"#,
-        )
-        .expect("enveloped catalog");
-
-        assert_eq!(
-            catalog
-                .lookup("anthropic", "claude-fresh")
-                .expect("pricing")
-                .output_cost_per_token,
-            15e-6
-        );
-    }
-
-    #[test]
-    fn cache_artifact_is_versioned_and_expires_after_one_day() {
-        let catalog = ModelsDevCatalog::decode(
-            r#"{
-                "openai": {
-                    "models": {
-                        "gpt-fresh": {
-                            "id": "gpt-fresh",
-                            "cost": { "input": 2.5, "output": 10 }
-                        }
-                    }
-                },
-                "anthropic": {
-                    "models": {
-                        "claude-fresh": {
-                            "id": "claude-fresh",
-                            "cost": { "input": 3, "output": 15 }
-                        }
-                    }
-                }
-            }"#,
-        )
-        .expect("catalog");
-        let fetched_at = UNIX_EPOCH + Duration::from_secs(1_000_000);
-        let artifact = ModelsDevCacheArtifact::new(catalog, fetched_at);
-
-        assert_eq!(artifact.version, ModelsDevCache::ARTIFACT_VERSION);
-        assert!(!artifact.is_stale(fetched_at + Duration::from_secs(86_400)));
-        assert!(artifact.is_stale(fetched_at + Duration::from_secs(86_401)));
-        assert_eq!(
-            ModelsDevCache::cache_path(Some(PathBuf::from("cache-root").as_path())),
-            PathBuf::from("cache-root")
-                .join("model-pricing")
-                .join("models-dev-v1.json")
-        );
-    }
-
-    #[tokio::test]
-    async fn concurrent_refreshes_for_one_cache_path_share_one_operation() {
-        let coordinator = ModelsDevRefreshCoordinator::default();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let first_calls = Arc::clone(&calls);
-        let path = PathBuf::from("pricing.json");
-        let now = UNIX_EPOCH + Duration::from_secs(1_000_000);
-
-        let first = coordinator.refresh(path.clone(), now, async move {
-            first_calls.fetch_add(1, Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            true
-        });
-        let second = coordinator.refresh(path, now, async {
-            panic!("the second caller must await the first operation");
-        });
-
-        assert!(tokio::join!(first, second).0);
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn failed_refresh_is_not_retried_within_the_attempt_window() {
-        let coordinator = ModelsDevRefreshCoordinator::default();
-        let path = PathBuf::from("pricing.json");
-        let now = UNIX_EPOCH + Duration::from_secs(1_000_000);
-
-        assert!(
-            !coordinator
-                .refresh(path.clone(), now, async { false })
-                .await
-        );
-        assert!(
-            !coordinator
-                .refresh(path, now + Duration::from_secs(60), async {
-                    panic!("the 15-minute bound must suppress this attempt");
-                })
-                .await
-        );
-    }
-
-    #[test]
-    fn cache_path_uses_the_existing_per_user_cache_root() {
-        let cache_root = ModelsDevCache::default_cache_root().expect("per-user cache root");
-        assert_eq!(
-            ModelsDevCache::cache_path(None),
-            cache_root.join("model-pricing").join("models-dev-v1.json")
-        );
-    }
-}
-
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -1201,4 +726,479 @@ async fn refresh_catalog(now: SystemTime, cache_root: Option<&Path>) -> bool {
         catalog.merge_priceable_entries_from(&cached.catalog);
     }
     ModelsDevCache::save(catalog, now, cache_root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ModelsDevCache, ModelsDevCacheArtifact, ModelsDevCatalog, ModelsDevRefreshCoordinator,
+        fingerprint_catalog_at, fingerprint_catalog_prices,
+    };
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    /// Two providers with two models each, written in a caller-chosen key
+    /// order. `ModelsDevCatalog` stores both levels in `HashMap`s, so the
+    /// order the JSON arrives in is the order the maps iterate in.
+    fn catalog_two_providers(input_per_million: f64, reversed: bool) -> ModelsDevCatalog {
+        let openai = format!(
+            r#""openai": {{
+                "id": "openai",
+                "models": {{
+                    "openai/gpt-fresh": {{
+                        "id": "openai/gpt-fresh",
+                        "cost": {{ "input": {input_per_million}, "output": 10 }}
+                    }},
+                    "openai/gpt-mini": {{
+                        "id": "openai/gpt-mini",
+                        "cost": {{ "input": 0.25, "output": 2 }}
+                    }}
+                }}
+            }}"#
+        );
+        let anthropic = r#""anthropic": {
+                "id": "anthropic",
+                "models": {
+                    "anthropic/claude-sonnet": {
+                        "id": "anthropic/claude-sonnet",
+                        "cost": { "input": 3, "output": 15 }
+                    },
+                    "anthropic/claude-haiku": {
+                        "id": "anthropic/claude-haiku",
+                        "cost": { "input": 1, "output": 5 }
+                    }
+                }
+            }"#
+        .to_string();
+        let ordered = if reversed {
+            format!("{{{anthropic}, {openai}}}")
+        } else {
+            format!("{{{openai}, {anthropic}}}")
+        };
+        ModelsDevCatalog::decode(&ordered).expect("catalog")
+    }
+
+    /// A one-model catalog, enough to tell two saves apart by lookup.
+    fn catalog_priced_at(input_per_million: f64) -> ModelsDevCatalog {
+        ModelsDevCatalog::decode(&format!(
+            r#"{{
+                "openai": {{
+                    "id": "openai",
+                    "models": {{
+                        "openai/gpt-fresh": {{
+                            "id": "openai/gpt-fresh",
+                            "cost": {{ "input": {input_per_million}, "output": 10 }}
+                        }}
+                    }}
+                }}
+            }}"#
+        ))
+        .expect("catalog")
+    }
+
+    #[test]
+    fn save_writes_a_complete_catalog_to_disk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = UNIX_EPOCH + Duration::from_secs(1_000);
+
+        assert!(ModelsDevCache::save(
+            catalog_priced_at(2.5),
+            now,
+            Some(dir.path())
+        ));
+
+        // Read the file rather than calling `load`. `load` consults CACHE_MEMO,
+        // which `save` just populated in this process, so it would return the
+        // in-memory artifact even if nothing reached disk.
+        let path = ModelsDevCache::cache_path(Some(dir.path()));
+        let on_disk: ModelsDevCacheArtifact =
+            serde_json::from_slice(&std::fs::read(&path).expect("read the cache file"))
+                .expect("the file itself must hold a complete catalog");
+        assert_eq!(
+            on_disk
+                .catalog
+                .lookup("openai", "gpt-fresh")
+                .expect("pricing")
+                .input_cost_per_token,
+            2.5e-6
+        );
+        assert_eq!(on_disk.version, ModelsDevCache::ARTIFACT_VERSION);
+    }
+
+    /// SBS-941: a daily refetch rewrites `fetched_at` and reshuffles HashMap
+    /// keys. The fingerprint that invalidates dollar caches must ignore both.
+    #[test]
+    fn price_fingerprint_ignores_fetch_time_and_key_order() {
+        let first = catalog_priced_at(2.5);
+        let second = catalog_priced_at(2.5);
+        assert_eq!(
+            fingerprint_catalog_prices(&first),
+            fingerprint_catalog_prices(&second)
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let early = UNIX_EPOCH + Duration::from_secs(1_000);
+        let later = UNIX_EPOCH + Duration::from_secs(1_000 + 24 * 60 * 60);
+        assert!(ModelsDevCache::save(
+            catalog_priced_at(2.5),
+            early,
+            Some(dir.path())
+        ));
+        let first_bytes = std::fs::read(ModelsDevCache::cache_path(Some(dir.path()))).unwrap();
+        assert!(ModelsDevCache::save(
+            catalog_priced_at(2.5),
+            later,
+            Some(dir.path())
+        ));
+        let second_bytes = std::fs::read(ModelsDevCache::cache_path(Some(dir.path()))).unwrap();
+        assert_ne!(
+            first_bytes, second_bytes,
+            "a refetch must actually rewrite the artifact"
+        );
+
+        let first_artifact: ModelsDevCacheArtifact =
+            serde_json::from_slice(&first_bytes).expect("first artifact");
+        let second_artifact: ModelsDevCacheArtifact =
+            serde_json::from_slice(&second_bytes).expect("second artifact");
+        assert_eq!(
+            fingerprint_catalog_prices(&first_artifact.catalog),
+            fingerprint_catalog_prices(&second_artifact.catalog)
+        );
+        assert_ne!(
+            fingerprint_catalog_prices(&catalog_priced_at(2.5)),
+            fingerprint_catalog_prices(&catalog_priced_at(3.0))
+        );
+    }
+
+    /// The sort inside the fingerprint is the only thing standing between a
+    /// reshuffled `HashMap` and a daily cache wipe, so exercise both levels
+    /// with more than one key.
+    #[test]
+    fn price_fingerprint_ignores_provider_and_model_key_order() {
+        assert_eq!(
+            fingerprint_catalog_prices(&catalog_two_providers(2.5, false)),
+            fingerprint_catalog_prices(&catalog_two_providers(2.5, true))
+        );
+        assert_ne!(
+            fingerprint_catalog_prices(&catalog_two_providers(2.5, false)),
+            fingerprint_catalog_prices(&catalog_two_providers(3.0, true)),
+            "a rate change still has to move the fingerprint"
+        );
+    }
+
+    /// Identifiers are folded in one after another. Without a length frame,
+    /// `("ab", "c")` and `("a", "bc")` hash the same, so a rename between two
+    /// models could hide a rate change.
+    #[test]
+    fn price_fingerprint_frames_identifiers() {
+        let split = |first: &str, second: &str| {
+            ModelsDevCatalog::decode(&format!(
+                r#"{{
+                    "openai": {{
+                        "id": "openai",
+                        "models": {{
+                            "{first}": {{
+                                "id": "{second}",
+                                "cost": {{ "input": 1, "output": 2 }}
+                            }}
+                        }}
+                    }}
+                }}"#
+            ))
+            .expect("catalog")
+        };
+        assert_ne!(
+            fingerprint_catalog_prices(&split("ab", "c")),
+            fingerprint_catalog_prices(&split("a", "bc"))
+        );
+    }
+
+    /// SBS-941: `lookup` refuses a catalog past `CACHE_TTL`, so anything priced
+    /// while it was stale used the built-in rate card. Hashing the stale file
+    /// would make the refresh that revives the same rates a no-op, and the
+    /// fallback dollars would survive the rescan that is supposed to fix them.
+    #[test]
+    fn price_fingerprint_treats_a_stale_catalog_as_no_catalog() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = Some(dir.path());
+        let fetched = UNIX_EPOCH + Duration::from_secs(1_000);
+        let fresh = fetched + Duration::from_secs(60 * 60);
+        let expired = fetched + Duration::from_secs(25 * 60 * 60);
+
+        assert_eq!(
+            fingerprint_catalog_at(fresh, root),
+            0,
+            "no catalog on disk hashes as no catalog"
+        );
+
+        assert!(ModelsDevCache::save(catalog_priced_at(2.5), fetched, root));
+        let priced = fingerprint_catalog_at(fresh, root);
+        assert_ne!(priced, 0, "a usable catalog has to hash to something");
+        assert_eq!(
+            fingerprint_catalog_at(expired, root),
+            0,
+            "a catalog `lookup` refuses must hash as no catalog"
+        );
+
+        // The daily refetch that finds the same rates: new `fetched_at`, same
+        // prices. It must revive the fingerprint the fresh catalog had, so the
+        // fallback-priced records written while it was stale get dropped.
+        assert!(ModelsDevCache::save(catalog_priced_at(2.5), expired, root));
+        assert_eq!(fingerprint_catalog_at(expired, root), priced);
+
+        assert!(ModelsDevCache::save(catalog_priced_at(3.0), expired, root));
+        assert_ne!(fingerprint_catalog_at(expired, root), priced);
+    }
+
+    /// SBS-870: `File::create` truncated the live cache to zero bytes before
+    /// the new JSON landed. A second process reading in that window - or this
+    /// one dying mid-write - lost a good catalog and reported no prices.
+    ///
+    /// This test holds a real, live handle open on the cache the way a
+    /// concurrent reader mid-`load` would, then triggers a second `save`, and
+    /// is not platform-gated: it must fail on `windows-latest` CI (where the
+    /// unix-only inode check above never ran) if `save` regresses to
+    /// `File::create` + `write_all`.
+    ///
+    /// Deliberately says nothing about whether the second `save` reports
+    /// success. On Unix `rename` always wins over an open reader, but on
+    /// Windows `MoveFileExW` racing a held handle is nondeterministic: ten
+    /// repeats of this test on this machine gave failure, failure, then
+    /// success. Asserting either outcome buys a flaky test. So this asserts
+    /// only the property that holds under both outcomes and that a truncating
+    /// write breaks:
+    ///
+    /// - replace won  -> the path points at the new file and this handle still
+    ///   holds the whole old one
+    /// - replace lost -> nothing was written, so the old file is untouched
+    /// - `File::create` -> the file this handle is reading is truncated to
+    ///   zero underneath it, and the parse below fails
+    ///
+    /// The Windows nondeterminism is worth knowing about beyond the test: a
+    /// `save` there can genuinely fail while another process holds the cache
+    /// open. It fails closed, keeping the previous catalog, and the next
+    /// refresh retries.
+    #[test]
+    fn save_does_not_overwrite_the_cache_while_a_reader_holds_it_open() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = UNIX_EPOCH + Duration::from_secs(1_000);
+        let path = ModelsDevCache::cache_path(Some(dir.path()));
+
+        assert!(ModelsDevCache::save(
+            catalog_priced_at(2.5),
+            now,
+            Some(dir.path())
+        ));
+
+        // Hold the file open the way a concurrent reader mid-`load` would.
+        let mut reader = std::fs::File::open(&path).expect("open the live cache");
+
+        let _ = ModelsDevCache::save(catalog_priced_at(9.0), now, Some(dir.path()));
+
+        let mut previous = Vec::new();
+        std::io::Read::read_to_end(&mut reader, &mut previous).expect("read the held handle");
+        let held = serde_json::from_slice::<ModelsDevCacheArtifact>(&previous)
+            .expect("the held handle must still see a complete catalog");
+        assert_eq!(
+            held.catalog
+                .lookup("openai", "gpt-fresh")
+                .expect("pricing")
+                .input_cost_per_token,
+            2.5e-6,
+            "the concurrent reader must still get the pre-save catalog, not a \
+             truncated or half-rewritten one"
+        );
+    }
+
+    #[test]
+    fn save_leaves_no_temp_file_behind() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = UNIX_EPOCH + Duration::from_secs(1_000);
+        let path = ModelsDevCache::cache_path(Some(dir.path()));
+
+        assert!(ModelsDevCache::save(
+            catalog_priced_at(2.5),
+            now,
+            Some(dir.path())
+        ));
+
+        let parent = path.parent().expect("cache dir");
+        let stray: Vec<_> = std::fs::read_dir(parent)
+            .expect("read cache dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name())
+            .filter(|name| name != "models-dev-v1.json")
+            .collect();
+        assert!(stray.is_empty(), "left temp files behind: {stray:?}");
+    }
+
+    #[test]
+    fn decodes_top_level_provider_map_and_converts_million_token_rates() {
+        let catalog = ModelsDevCatalog::decode(
+            r#"{
+                "openai": {
+                    "id": "openai",
+                    "models": {
+                        "openai/gpt-fresh": {
+                            "id": "openai/gpt-fresh",
+                            "cost": {
+                                "input": 2.5,
+                                "output": 10,
+                                "cache_read": 0.25,
+                                "cache_write": 3.75,
+                                "context_over_200k": {
+                                    "input": 5,
+                                    "output": 15,
+                                    "cache_read": 0.5,
+                                    "cache_write": 7.5
+                                }
+                            }
+                        }
+                    }
+                },
+                "anthropic": {
+                    "models": {
+                        "claude-fresh": {
+                            "id": "claude-fresh",
+                            "cost": { "input": 3, "output": 15 }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .expect("top-level catalog");
+
+        let pricing = catalog.lookup("openai", "gpt-fresh").expect("pricing");
+        assert_eq!(pricing.input_cost_per_token, 2.5e-6);
+        assert_eq!(pricing.output_cost_per_token, 10e-6);
+        assert_eq!(pricing.cache_read_input_cost_per_token, Some(0.25e-6));
+        assert_eq!(pricing.cache_write_input_cost_per_token, Some(3.75e-6));
+        assert_eq!(pricing.threshold_tokens, Some(200_000));
+        assert_eq!(pricing.input_cost_per_token_above_threshold, Some(5e-6));
+    }
+
+    #[test]
+    fn decodes_providers_envelope() {
+        let catalog = ModelsDevCatalog::decode(
+            r#"{
+                "providers": {
+                    "anthropic": {
+                        "id": "anthropic",
+                        "models": {
+                            "claude-fresh": {
+                                "id": "claude-fresh",
+                                "cost": { "input": 3, "output": 15 }
+                            }
+                        }
+                    },
+                    "openai": {
+                        "models": {
+                            "gpt-fresh": {
+                                "id": "gpt-fresh",
+                                "cost": { "input": 2.5, "output": 10 }
+                            }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .expect("enveloped catalog");
+
+        assert_eq!(
+            catalog
+                .lookup("anthropic", "claude-fresh")
+                .expect("pricing")
+                .output_cost_per_token,
+            15e-6
+        );
+    }
+
+    #[test]
+    fn cache_artifact_is_versioned_and_expires_after_one_day() {
+        let catalog = ModelsDevCatalog::decode(
+            r#"{
+                "openai": {
+                    "models": {
+                        "gpt-fresh": {
+                            "id": "gpt-fresh",
+                            "cost": { "input": 2.5, "output": 10 }
+                        }
+                    }
+                },
+                "anthropic": {
+                    "models": {
+                        "claude-fresh": {
+                            "id": "claude-fresh",
+                            "cost": { "input": 3, "output": 15 }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .expect("catalog");
+        let fetched_at = UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let artifact = ModelsDevCacheArtifact::new(catalog, fetched_at);
+
+        assert_eq!(artifact.version, ModelsDevCache::ARTIFACT_VERSION);
+        assert!(!artifact.is_stale(fetched_at + Duration::from_secs(86_400)));
+        assert!(artifact.is_stale(fetched_at + Duration::from_secs(86_401)));
+        assert_eq!(
+            ModelsDevCache::cache_path(Some(PathBuf::from("cache-root").as_path())),
+            PathBuf::from("cache-root")
+                .join("model-pricing")
+                .join("models-dev-v1.json")
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_refreshes_for_one_cache_path_share_one_operation() {
+        let coordinator = ModelsDevRefreshCoordinator::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let first_calls = Arc::clone(&calls);
+        let path = PathBuf::from("pricing.json");
+        let now = UNIX_EPOCH + Duration::from_secs(1_000_000);
+
+        let first = coordinator.refresh(path.clone(), now, async move {
+            first_calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            true
+        });
+        let second = coordinator.refresh(path, now, async {
+            panic!("the second caller must await the first operation");
+        });
+
+        assert!(tokio::join!(first, second).0);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_refresh_is_not_retried_within_the_attempt_window() {
+        let coordinator = ModelsDevRefreshCoordinator::default();
+        let path = PathBuf::from("pricing.json");
+        let now = UNIX_EPOCH + Duration::from_secs(1_000_000);
+
+        assert!(
+            !coordinator
+                .refresh(path.clone(), now, async { false })
+                .await
+        );
+        assert!(
+            !coordinator
+                .refresh(path, now + Duration::from_secs(60), async {
+                    panic!("the 15-minute bound must suppress this attempt");
+                })
+                .await
+        );
+    }
+
+    #[test]
+    fn cache_path_uses_the_existing_per_user_cache_root() {
+        let cache_root = ModelsDevCache::default_cache_root().expect("per-user cache root");
+        assert_eq!(
+            ModelsDevCache::cache_path(None),
+            cache_root.join("model-pricing").join("models-dev-v1.json")
+        );
+    }
 }

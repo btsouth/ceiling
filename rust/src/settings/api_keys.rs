@@ -187,104 +187,6 @@ impl ApiKeys {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// SBS-623: `save` atomically replaces the whole file, so a store that
-    /// silently decoded as empty takes every unread key with it on the next
-    /// write. The fail-open `load` must stay fail-open for readers, and the
-    /// read-modify-write entry point must fail closed.
-    #[test]
-    fn an_unreadable_store_fails_closed_for_updates_but_open_for_readers() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("api_keys.json");
-
-        let mut keys = ApiKeys::default();
-        keys.set("openrouter", "or-secret-1", None);
-        keys.set("groq", "groq-secret-2", None);
-        keys.save_to(&path).expect("seed api keys");
-
-        // Corrupt the store the way a DPAPI failure or partial write would.
-        std::fs::write(&path, b"{not-valid-json").expect("corrupt file");
-
-        let error = ApiKeys::try_load_from(&path)
-            .expect_err("an existing store that will not decode must be an error");
-        assert!(
-            !format!("{error}").is_empty(),
-            "the failure must carry a diagnosable message"
-        );
-
-        // The fail-open reader contract is deliberate and still holds; it is
-        // only unsafe when followed by a save, which is what load_for_update
-        // now guards.
-        assert!(
-            ApiKeys::try_load_from(&path).is_err(),
-            "a corrupt store must not decode as an empty one for writers"
-        );
-    }
-
-    /// A store that was never created is genuinely empty, not an error — first
-    /// run must still be able to save a key.
-    #[test]
-    fn a_missing_store_is_an_empty_store_not_an_error() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("api_keys.json");
-
-        let keys = ApiKeys::try_load_from(&path).expect("missing file loads as empty");
-        assert!(keys.keys.is_empty());
-    }
-
-    /// The round trip a legitimate update takes: every previously stored key
-    /// survives writing one more.
-    #[test]
-    fn saving_one_key_keeps_the_others() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("api_keys.json");
-
-        let mut keys = ApiKeys::default();
-        keys.set("openrouter", "or-secret-1", None);
-        keys.set("groq", "groq-secret-2", None);
-        keys.save_to(&path).expect("seed");
-
-        let mut keys = ApiKeys::try_load_from(&path).expect("load");
-        keys.set("openrouter", "or-secret-replacement", None);
-        keys.save_to(&path).expect("save");
-
-        let reloaded = ApiKeys::try_load_from(&path).expect("reload");
-        assert_eq!(reloaded.get("groq"), Some("groq-secret-2"));
-        assert_eq!(reloaded.get("openrouter"), Some("or-secret-replacement"));
-    }
-
-    #[test]
-    fn concurrent_provider_updates_both_survive() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = std::sync::Arc::new(dir.path().join("api_keys.json"));
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
-
-        let writers: Vec<_> = [("openrouter", "or-secret"), ("groq", "groq-secret")]
-            .into_iter()
-            .map(|(provider, secret)| {
-                let path = path.clone();
-                let barrier = barrier.clone();
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    ApiKeys::update_at(&path, |keys| keys.set(provider, secret, None))
-                        .expect("concurrent update");
-                })
-            })
-            .collect();
-        barrier.wait();
-        for writer in writers {
-            writer.join().expect("writer thread");
-        }
-
-        let keys = ApiKeys::try_load_from(&path).expect("reload");
-        assert_eq!(keys.get("openrouter"), Some("or-secret"));
-        assert_eq!(keys.get("groq"), Some("groq-secret"));
-    }
-}
-
 fn mask_api_key(api_key: &str) -> String {
     let chars: Vec<char> = api_key.chars().collect();
     if chars.len() > 12 {
@@ -644,4 +546,102 @@ pub fn get_api_key_providers() -> Vec<ProviderConfigInfo> {
             dashboard_url: Some("https://crossmodel.ai"),
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// SBS-623: `save` atomically replaces the whole file, so a store that
+    /// silently decoded as empty takes every unread key with it on the next
+    /// write. The fail-open `load` must stay fail-open for readers, and the
+    /// read-modify-write entry point must fail closed.
+    #[test]
+    fn an_unreadable_store_fails_closed_for_updates_but_open_for_readers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("api_keys.json");
+
+        let mut keys = ApiKeys::default();
+        keys.set("openrouter", "or-secret-1", None);
+        keys.set("groq", "groq-secret-2", None);
+        keys.save_to(&path).expect("seed api keys");
+
+        // Corrupt the store the way a DPAPI failure or partial write would.
+        std::fs::write(&path, b"{not-valid-json").expect("corrupt file");
+
+        let error = ApiKeys::try_load_from(&path)
+            .expect_err("an existing store that will not decode must be an error");
+        assert!(
+            !format!("{error}").is_empty(),
+            "the failure must carry a diagnosable message"
+        );
+
+        // The fail-open reader contract is deliberate and still holds; it is
+        // only unsafe when followed by a save, which is what load_for_update
+        // now guards.
+        assert!(
+            ApiKeys::try_load_from(&path).is_err(),
+            "a corrupt store must not decode as an empty one for writers"
+        );
+    }
+
+    /// A store that was never created is genuinely empty, not an error — first
+    /// run must still be able to save a key.
+    #[test]
+    fn a_missing_store_is_an_empty_store_not_an_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("api_keys.json");
+
+        let keys = ApiKeys::try_load_from(&path).expect("missing file loads as empty");
+        assert!(keys.keys.is_empty());
+    }
+
+    /// The round trip a legitimate update takes: every previously stored key
+    /// survives writing one more.
+    #[test]
+    fn saving_one_key_keeps_the_others() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("api_keys.json");
+
+        let mut keys = ApiKeys::default();
+        keys.set("openrouter", "or-secret-1", None);
+        keys.set("groq", "groq-secret-2", None);
+        keys.save_to(&path).expect("seed");
+
+        let mut keys = ApiKeys::try_load_from(&path).expect("load");
+        keys.set("openrouter", "or-secret-replacement", None);
+        keys.save_to(&path).expect("save");
+
+        let reloaded = ApiKeys::try_load_from(&path).expect("reload");
+        assert_eq!(reloaded.get("groq"), Some("groq-secret-2"));
+        assert_eq!(reloaded.get("openrouter"), Some("or-secret-replacement"));
+    }
+
+    #[test]
+    fn concurrent_provider_updates_both_survive() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = std::sync::Arc::new(dir.path().join("api_keys.json"));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+
+        let writers: Vec<_> = [("openrouter", "or-secret"), ("groq", "groq-secret")]
+            .into_iter()
+            .map(|(provider, secret)| {
+                let path = path.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    ApiKeys::update_at(&path, |keys| keys.set(provider, secret, None))
+                        .expect("concurrent update");
+                })
+            })
+            .collect();
+        barrier.wait();
+        for writer in writers {
+            writer.join().expect("writer thread");
+        }
+
+        let keys = ApiKeys::try_load_from(&path).expect("reload");
+        assert_eq!(keys.get("openrouter"), Some("or-secret"));
+        assert_eq!(keys.get("groq"), Some("groq-secret"));
+    }
 }

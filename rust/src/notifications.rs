@@ -184,7 +184,7 @@ fn spend_anomaly_absolute_trigger_usd() -> f64 {
 /// absolute multiple of the floor: the budget alert is a separate opt-in and
 /// cannot be this feature's only answer for a light user (SBS-967).
 fn spend_spike_ratio(today_usd: f64, baseline_usd: f64) -> Option<f64> {
-    (baseline_usd > 0.0).then(|| today_usd / baseline_usd)
+    (baseline_usd > 0.0).then_some(today_usd / baseline_usd)
 }
 
 fn is_spend_spike(today_usd: f64, baseline_usd: f64, multiplier: f64) -> bool {
